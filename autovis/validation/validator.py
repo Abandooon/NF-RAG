@@ -1,185 +1,134 @@
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple, Any
-import json
-import time
-import re
-
+from typing import Dict, List, Optional
+import os
+import yaml
 from openai import OpenAI
 
-from autovis.config import load_config
-from autovis.abox.arxml_index import ARXMLFactIndex
-from autovis.norms.canonicalize import CanonicalNorm
 from autovis.generation.models import AnswerBundle, Claim
-
-
-@dataclass
-class ClaimValidation:
-    claim_id: str
-    existence_ok: bool
-    support_ok: Optional[bool]  # None if not checked
-    problems: List[str]
+from autovis.abox.arxml_index import ARXMLFactIndex, Fact
+from autovis.norms.canonicalize import CanonicalNorm
 
 
 @dataclass
 class ValidationReport:
     existence_precision: float
     support_precision: Optional[float]
-    per_claim: List[ClaimValidation]
+    total_claims: int
+    existence_pass: int
+    support_pass: Optional[int]
 
 
 class CitationValidator:
-    """Task-4: Citation validator (existence + support).
-
-    - Existence: deterministic.
-    - Support: heuristic or LLM-judge.
-    """
-
-    def __init__(
-        self,
-        config_path: str = "config/config.yaml",
-        support_mode: str = "llm_judge",  # or "heuristic" or "off"
-        support_threshold: float = 0.65,
-    ):
+    def __init__(self, support_mode: str = "heuristic", config_path: str = "config/config.yaml"):
         self.support_mode = support_mode
-        self.support_threshold = support_threshold
 
-        cfg = load_config(config_path)
-        api_key = cfg.llm.api_key
-        self.client = OpenAI(api_key=api_key, base_url=cfg.llm.base_url) if api_key else None
-        self.model = cfg.llm.model
+        if support_mode == "llm_judge":
+            # Load config for LLM
+            if os.path.exists(config_path):
+                with open(config_path, 'r', encoding='utf-8') as f:
+                    cfg = yaml.safe_load(f) or {}
+            else:
+                cfg = {}
+
+            api_key = os.getenv("LLM_API_KEY") or cfg.get('llm', {}).get('api_key')
+            base_url = cfg.get('llm', {}).get('base_url', "https://api.openai.com/v1")
+            self.client = OpenAI(api_key=api_key, base_url=base_url)
+            self.model = cfg.get('llm', {}).get('model', "gpt-4o")
+            # ✅ 修复 temperature
+            temp = cfg.get('llm', {}).get('temperature', 0.2)
+            self.temperature = max(0.01, temp) if temp == 0.0 else temp
 
     def validate(
-        self,
-        answer: AnswerBundle,
-        fact_index: ARXMLFactIndex,
-        norm_index: Dict[str, CanonicalNorm],
+            self,
+            answer: AnswerBundle,
+            fact_index: ARXMLFactIndex,
+            norm_index: Dict[str, CanonicalNorm]
     ) -> ValidationReport:
-        per: List[ClaimValidation] = []
-        existence_ok_cnt = 0
-        support_ok_cnt = 0
-        support_checked = 0
 
-        for c in answer.claims:
-            problems: List[str] = []
+        total = len(answer.claims)
+        existence_pass = 0
+        support_pass = 0 if self.support_mode != "off" else None
 
-            # existence
-            f_ok, n_ok = True, True
-            for fid in c.fact_refs:
-                if not fact_index.exists(fid):
-                    f_ok = False
-                    problems.append(f"Missing FactRef: {fid}")
-            for nid in c.norm_refs:
-                if nid not in norm_index:
-                    n_ok = False
-                    problems.append(f"Missing NormRef: {nid}")
+        for claim in answer.claims:
+            # Stage 1: Existence check
+            fact_exists = all(fact_index.exists(fid) for fid in claim.fact_refs)
+            norm_exists = all(nid in norm_index for nid in claim.norm_refs)
 
-            existence_ok = f_ok and n_ok
-            if existence_ok:
-                existence_ok_cnt += 1
+            if fact_exists and norm_exists:
+                existence_pass += 1
 
-            support_ok: Optional[bool] = None
-            if self.support_mode != "off" and existence_ok:
-                support_ok = self._support_check(c, fact_index, norm_index)
-                support_checked += 1
-                if support_ok:
-                    support_ok_cnt += 1
+            # Stage 2: Support check
+            if self.support_mode == "llm_judge" and support_pass is not None:
+                facts = [fact_index.get(fid) for fid in claim.fact_refs if fact_index.exists(fid)]
+                norms = [norm_index[nid] for nid in claim.norm_refs if nid in norm_index]
 
-            per.append(ClaimValidation(
-                claim_id=c.claim_id,
-                existence_ok=existence_ok,
-                support_ok=support_ok,
-                problems=problems
-            ))
+                if self._llm_judge_support(claim, facts, norms):
+                    support_pass += 1
+            elif self.support_mode == "heuristic" and support_pass is not None:
+                if self._heuristic_support(claim, fact_index, norm_index):
+                    support_pass += 1
 
-        existence_precision = existence_ok_cnt / max(1, len(answer.claims))
-        support_precision = None
-        if self.support_mode != "off":
-            support_precision = support_ok_cnt / max(1, support_checked)
+        existence_precision = existence_pass / total if total > 0 else 0.0
+        support_precision = (support_pass / total) if (support_pass is not None and total > 0) else None
 
         return ValidationReport(
             existence_precision=existence_precision,
             support_precision=support_precision,
-            per_claim=per
+            total_claims=total,
+            existence_pass=existence_pass,
+            support_pass=support_pass
         )
 
-    def _support_check(self, claim: Claim, fact_index: ARXMLFactIndex, norm_index: Dict[str, CanonicalNorm]) -> bool:
-        if self.support_mode == "heuristic":
-            return self._heuristic_support(claim, fact_index, norm_index)
-        if self.support_mode == "llm_judge":
-            return self._llm_judge_support(claim, fact_index, norm_index)
-        return True
+    def _heuristic_support(self, claim: Claim, fact_index: ARXMLFactIndex,
+                           norm_index: Dict[str, CanonicalNorm]) -> bool:
+        # Simple heuristic: check if claim text contains keywords from facts/norms
+        claim_lower = claim.text.lower()
 
-    def _heuristic_support(self, claim: Claim, fact_index: ARXMLFactIndex, norm_index: Dict[str, CanonicalNorm]) -> bool:
-        # Very conservative heuristic: require at least one overlapping keyword between claim and evidence texts.
-        text = (claim.text or "").lower()
-        evidence = []
+        # Check fact alignment
         for fid in claim.fact_refs:
-            f = fact_index.get(fid)
-            if f:
-                evidence.append(f.xml.lower())
+            fact = fact_index.get(fid)
+            if fact and fact.text and fact.text.lower() in claim_lower:
+                return True
+
+        # Check norm alignment
         for nid in claim.norm_refs:
-            n = norm_index.get(nid)
-            if n:
-                evidence.append((n.title + " " + (n.requirement or "")).lower())
+            norm = norm_index.get(nid)
+            if norm and norm.title and any(word in claim_lower for word in norm.title.lower().split()[:3]):
+                return True
 
-        joined = " ".join(evidence)
-        # pick tokens length>=4
-        toks = [t for t in re.findall(r"[a-z0-9_]{4,}", text)][:10]
-        hit = any(t in joined for t in toks)
-        return bool(hit)
+        return False
 
-    def _llm_judge_support(self, claim: Claim, fact_index: ARXMLFactIndex, norm_index: Dict[str, CanonicalNorm]) -> bool:
-        if self.client is None:
+    def _llm_judge_support(self, claim: Claim, facts: List[Fact], norms: List[CanonicalNorm]) -> bool:
+        if not facts and not norms:
             return False
 
-        fact_evi = []
-        for fid in claim.fact_refs[:4]:
-            f = fact_index.get(fid)
-            if f:
-                fact_evi.append({"fact_id": fid, "xpath": f.xpath, "xml": f.xml})
+        fact_texts = "\n".join([f"- [{f.tag}] {f.text} (xpath: {f.xpath})" for f in facts]) if facts else "None"
+        norm_texts = "\n".join([f"- [{n.severity}] {n.title}: {n.requirement}" for n in norms]) if norms else "None"
 
-        norm_evi = []
-        for nid in claim.norm_refs[:4]:
-            n = norm_index.get(nid)
-            if n:
-                norm_evi.append({"norm_id": nid, "title": n.title, "requirement": n.requirement, "condition": n.condition})
+        prompt = f"""
+You are a citation validator. Determine if the evidence supports the claim.
 
-        system = """You are a strict evidence checker.
-Given a claim and its cited evidence, decide whether the evidence SUPPORTS the claim.
+Claim: {claim.text}
 
-Return ONLY JSON:
-{"label":"supported|unsupported|unclear","confidence":0.0-1.0}
+Facts:
+{fact_texts}
 
-Guidelines:
-- supported: claim is entailed or strongly justified by evidence
-- unsupported: evidence contradicts or does not contain required info
-- unclear: evidence is insufficient/ambiguous
-"""
+Norms:
+{norm_texts}
 
-        payload = {
-            "claim_id": claim.claim_id,
-            "claim_text": claim.text,
-            "cited_facts": fact_evi,
-            "cited_norms": norm_evi,
-        }
+Does the evidence support the claim? Answer ONLY "yes" or "no".
+""".strip()
 
         try:
             resp = self.client.chat.completions.create(
                 model=self.model,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-                ],
-                response_format={"type": "json_object"},
-                temperature=0.0,
-                seed=42,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=self.temperature,  # ✅ 使用修复后的 temperature
+                max_tokens=10
             )
-            txt = resp.choices[0].message.content or "{}"
-            data = json.loads(txt)
-            label = (data.get("label") or "").strip().lower()
-            conf = float(data.get("confidence") or 0.0)
-            return label == "supported" and conf >= self.support_threshold
+            answer = resp.choices[0].message.content.strip().lower()
+            return "yes" in answer
         except Exception as e:
             print(f"[Warn] LLM-judge support check failed: {e}")
             return False

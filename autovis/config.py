@@ -47,6 +47,10 @@ class RunConfig:
     support_mode: SupportMode = "llm_judge"
     planner_enabled: bool = True
     print_plan: bool = True
+    # === 新增：Prompt Dump 开关 ===
+    dump_prompts: bool = False
+    dump_prompts_dir: str = ""  # 空则默认用 paths.output_json_dir/prompts
+    dump_prompts_include_fallback: bool = True  # 是否把 JSON mode/fallback 的 prompt 也落盘
 
 
 @dataclass(frozen=True)
@@ -162,6 +166,11 @@ def load_config(config_path: Optional[str] = None) -> AppConfig:
         support_mode=run_raw.get("support_mode", "llm_judge"),
         planner_enabled=bool(run_raw.get("planner_enabled", True)),
         print_plan=bool(run_raw.get("print_plan", True)),
+
+        # 新增
+        dump_prompts=bool(run_raw.get("dump_prompts", False)),
+        dump_prompts_dir=str(run_raw.get("dump_prompts_dir", "")) or "",
+        dump_prompts_include_fallback=bool(run_raw.get("dump_prompts_include_fallback", True)),
     )
 
     return AppConfig(llm=llm, neo4j=neo, paths=paths, run=run)
