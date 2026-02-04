@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<AUTOSAR xmlns="http://autosar.org/schema/r4.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://autosar.org/schema/r4.0 AUTOSAR_4-2-2.xsd">
+  <AR-PACKAGES>
+    <AR-PACKAGE>
+      <SHORT-NAME>ASW_Receive_Core1</SHORT-NAME>
+      <ELEMENTS>
+        <APPLICATION-SW-COMPONENT-TYPE>
+          <SHORT-NAME>ASW_Receive_Core1</SHORT-NAME>
+          <ADMIN-DATA>
+            <SDGS>
+              <SDG GID="Master">
+                <SD>true</SD>
+              </SDG>
+            </SDGS>
+          </ADMIN-DATA>
+          <PORTS>
+            <R-PORT-PROTOTYPE UUID="0d39727e-1ea7-4005-ab79-b7ae842edd84">
+              <SHORT-NAME>RPort_Receive_u8</SHORT-NAME>
+              <REQUIRED-INTERFACE-TREF DEST="SENDER-RECEIVER-INTERFACE">/Interfaces/ETAS_SenderReceiverInterface_uint8</REQUIRED-INTERFACE-TREF>
+            </R-PORT-PROTOTYPE>
+            <R-PORT-PROTOTYPE UUID="01595811-5538-4294-a178-cbc41a5633f9">
+              <SHORT-NAME>RPort_Receive_u32</SHORT-NAME>
+              <REQUIRED-INTERFACE-TREF DEST="SENDER-RECEIVER-INTERFACE">/Interfaces/ETAS_SenderReceiverInterface_uint32</REQUIRED-INTERFACE-TREF>
+            </R-PORT-PROTOTYPE>
+          </PORTS>
+          <INTERNAL-BEHAVIORS>
+            <SWC-INTERNAL-BEHAVIOR UUID="5b18ef6b-2505-434f-89e2-bd7a112fe0f0">
+              <SHORT-NAME>IB_Receive</SHORT-NAME>
+              <EVENTS>
+                <TIMING-EVENT UUID="da29fde6-856e-4997-b08c-d301df02834a">
+                  <SHORT-NAME>TE_SWC_Receive_2ms</SHORT-NAME>
+                  <START-ON-EVENT-REF DEST="RUNNABLE-ENTITY">/ASW_Receive_Core1/ASW_Receive_Core1/IB_Receive/SWC_Receive_RE_2ms</START-ON-EVENT-REF>
+                  <PERIOD>0.002</PERIOD>
+                </TIMING-EVENT>
+                <TIMING-EVENT UUID="a1c2b2e3-8f52-48af-9f85-ec5564b6e076">
+                  <SHORT-NAME>TE_SWC_Receive_1000ms</SHORT-NAME>
+                  <START-ON-EVENT-REF DEST="RUNNABLE-ENTITY">/ASW_Receive_Core1/ASW_Receive_Core1/IB_Receive/SWC_Receive_RE_1000ms</START-ON-EVENT-REF>
+                  <PERIOD>1.0</PERIOD>
+                </TIMING-EVENT>
+                <TIMING-EVENT UUID="9be5e7a9-2b73-4851-ab32-87c29415b8cd">
+                  <SHORT-NAME>TE_SWC_Receive_1ms</SHORT-NAME>
+                  <START-ON-EVENT-REF DEST="RUNNABLE-ENTITY">/ASW_Receive_Core1/ASW_Receive_Core1/IB_Receive/SWC_Receive_RE_1ms</START-ON-EVENT-REF>
+                  <PERIOD>0.001</PERIOD>
+                </TIMING-EVENT>
+                <TIMING-EVENT UUID="b9f4073a-a24e-4a1b-9f93-71debe9818bf">
+                  <SHORT-NAME>TE_SWC_Receive_100ms</SHORT-NAME>
+                  <START-ON-EVENT-REF DEST="RUNNABLE-ENTITY">/ASW_Receive_Core1/ASW_Receive_Core1/IB_Receive/SWC_Receive_RE_100ms</START-ON-EVENT-REF>
+                  <PERIOD>0.1</PERIOD>
+                </TIMING-EVENT>
+              </EVENTS>
+              <RUNNABLES>
+                <RUNNABLE-ENTITY UUID="f7e747c5-e904-4196-8c88-08fa2b6c58b2">
+                  <SHORT-NAME>SWC_Receive_RE_2ms</SHORT-NAME>
+                  <DATA-RECEIVE-POINT-BY-VALUES>
+                    <VARIABLE-ACCESS UUID="427862c7-7c2e-412f-8dd2-8d810f93bb95">
+                      <SHORT-NAME>DRPV_uint8_0</SHORT-NAME>
+                      <ACCESSED-VARIABLE>
+                        <AUTOSAR-VARIABLE-IREF>
+                          <PORT-PROTOTYPE-REF DEST="R-PORT-PROTOTYPE">/ASW_Receive_Core1/ASW_Receive_Core1/RPort_Receive_u8</PORT-PROTOTYPE-REF>
+                          <TARGET-DATA-PROTOTYPE-REF DEST="VARIABLE-DATA-PROTOTYPE">/Interfaces/ETAS_SenderReceiverInterface_uint8/uint8</TARGET-DATA-PROTOTYPE-REF>
+                        </AUTOSAR-VARIABLE-IREF>
+                      </ACCESSED-VARIABLE>
+                    </VARIABLE-ACCESS>
+                  </DATA-RECEIVE-POINT-BY-VALUES>
+                  <SYMBOL>SWC_Receive_RE_2ms_func</SYMBOL>
+                </RUNNABLE-ENTITY>
+                <RUNNABLE-ENTITY UUID="ca0fe4ce-9cb9-409c-9412-eb3f567b6005">
+                  <SHORT-NAME>SWC_Receive_RE_1000ms</SHORT-NAME>
+                  <DATA-RECEIVE-POINT-BY-VALUES>
+                    <VARIABLE-ACCESS UUID="80749111-5db8-4350-8d89-adb80b66e8d2">
+                      <SHORT-NAME>DRPV_uint32_0</SHORT-NAME>
+                      <ACCESSED-VARIABLE>
+                        <AUTOSAR-VARIABLE-IREF>
+                          <PORT-PROTOTYPE-REF DEST="R-PORT-PROTOTYPE">/ASW_Receive_Core1/ASW_Receive_Core1/RPort_Receive_u32</PORT-PROTOTYPE-REF>
+                          <TARGET-DATA-PROTOTYPE-REF DEST="VARIABLE-DATA-PROTOTYPE">/Interfaces/ETAS_SenderReceiverInterface_uint32/uint32</TARGET-DATA-PROTOTYPE-REF>
+                        </AUTOSAR-VARIABLE-IREF>
+                      </ACCESSED-VARIABLE>
+                    </VARIABLE-ACCESS>
+                  </DATA-RECEIVE-POINT-BY-VALUES>
+                  <SYMBOL>SWC_Receive_RE_1000ms_func</SYMBOL>
+                </RUNNABLE-ENTITY>
+                <RUNNABLE-ENTITY UUID="3e242c86-823f-481b-8d9a-86469c79991d">
+                  <SHORT-NAME>SWC_Receive_RE_1ms</SHORT-NAME>
+                  <SYMBOL>SWC_Receive_RE_1ms_func</SYMBOL>
+                </RUNNABLE-ENTITY>
+                <RUNNABLE-ENTITY UUID="41d73c60-a528-4e60-8f18-4c56e81804b4">
+                  <SHORT-NAME>SWC_Receive_RE_100ms</SHORT-NAME>
+                  <SYMBOL>SWC_Receive_RE_100ms_func</SYMBOL>
+                </RUNNABLE-ENTITY>
+              </RUNNABLES>
+            </SWC-INTERNAL-BEHAVIOR>
+          </INTERNAL-BEHAVIORS>
+        </APPLICATION-SW-COMPONENT-TYPE>
+      </ELEMENTS>
+    </AR-PACKAGE>
+  </AR-PACKAGES>
+</AUTOSAR>
+

@@ -1,174 +1,210 @@
-# AutoVis-KGSE: Neuro-Symbolic Reconstruction of Legacy Model Artifacts
+# Evidence-Grounded & Auditable Engineering QA (TBox+K + Dual-Citation)
 
-**从序列化到洞察：面向复杂软件配置的元模型引导结构化提取框架**
+本仓库是在你现有的「**KG 驱动 Schema 合成 + LLM 结构化抽取**」原型之上，按论文的**实验设计目标**（工程合规性 + 可审计性 + 忠实度）做的重构版：
 
-## 📖 项目简介 (Introduction)
+- **TBox+K**：Neo4j 里已有的元模型（TBox）+ 约束/规范节点（K），不在代码里“自造规范”。
+- **ABox**：结构化工程数据直接来自 `ASW_COM.arxml` 这类 ARXML 文件（确定性解析，保留可复核 XPath + XML 片段）。
+- **可审计生成**：按 claim-by-claim 输出，每条 claim 必须绑定 **Dual-Citation**：
+  - `fact_refs` 指向 ABox 事实证据（`F:xxxxxxxxxx`）
+  - `norm_refs` 指向 TBox+K 规范证据（Neo4j 的 `Constraint` 节点 id/IRI）
+- **证据验证器**：对引用做 `existence + support` 两阶段校验，得到 **Claim-level Citation Precision (M3)**。
+- **反事实扰动忠实度 (M4 / PSF)**：对规范对象做“内存扰动”（不改 KG），看结论与 `NormRef` 是否按预期方向变化，避免 post-rationalization。
 
-**AutoVis-KGSE** (Knowledge-Guided Structured Extraction) 是一个**神经-符号 (Neuro-Symbolic)** 逆向工程框架，旨在解决工业界遗留模型制品（如 AUTOSAR ARXML）难以理解与维护的痛点。
-
-传统的解析器（Parser）受限于刚性语法，无法适应元模型演进；而端到端的大语言模型（LLM）生成往往伴随严重的结构幻觉。本项目通过引入**动态图式约束（Dynamic Schema Constraints）**，将存储在 Neo4j 中的**领域元模型（Meta-Model）** 实时转化为 LLM 的推理约束，实现了：
-
-1. **100% 语法合规**：提取结果严格遵循 AUTOSAR XSD 定义。
-2. **语义增强**：利用 LLM 推断变量命名背后的设计意图（如 `WhlSpd` -> `Wheel Speed`）。
-3. **确定性可视化**：基于提取的结构化数据生成标准 PlantUML 架构图。
-
----
-
-## 🏗️ 系统架构 (System Architecture)
-
-数据流向遵循 **"Meta-Model -> Schema -> Instance -> Visualization"** 的路径：
-
-1. **KG Query Engine**: 从 Neo4j 获取抽象元模型定义（Class, Attribute, Relation）。
-2. **Schema Synthesizer**: 动态合成 Pydantic 模型（JSON Schema）。
-3. **Neuro-Symbolic Decoder**: LLM (Gemini/GPT) 在 Schema 约束下解析 ARXML。
-4. **Deterministic Renderer**: 将结构化实例映射为 PlantUML 代码。
----
-
-## 📦 模块功能详解 (Module Details)
-
-### 1. 知识图谱连接器 (`src/kg`)
-
-负责与 Neo4j 交互，获取“上帝视角”的元模型约束。
-
-* **核心文件**: `neo4j_connector.py`
-* **输入**: 根节点类型名 (e.g., `"APPLICATION-SW-COMPONENT-TYPE"`)
-* **处理**: 执行 Cypher 查询，递归查找属性、继承关系 (`SUBCLASS_OF`) 和引用类型 (`TYPE_OF`)。
-* **输出**: `Dict` (包含属性列表、子节点结构、基数约束 `min/maxOccurs`)。
-
-### 2. 动态图式构建器 (`src/extraction`)
-
-核心算法模块，实现从静态图谱到动态 Python 类的转换。
-
-* **核心文件**: `schema_builder.py`
-* **输入**: 来自 KG 的元模型定义字典。
-* **处理**: 使用 `pydantic.create_model` 动态生成类。
-* 自动注入 `description` 字段，引导 LLM 进行语义推断。
-* 将 KG 中的 `is_list` 映射为 `List[T]`。
-
-
-* **输出**: `Type[BaseModel]` (即动态生成的 Pydantic 类)。
-
-### 3. LLM 智能提取代理 (`src/extraction`)
-
-基于 Structured Output 的神经符号解码器。
-
-* **核心文件**: `llm_agent.py`
-* **输入**:
-* `arxml_content`: 原始遗留 ARXML 字符串。
-* `schema_class`: 动态生成的 Pydantic 类（作为约束）。
-
-
-* **处理**: 调用 OpenAI 兼容接口（支持 Gemini/DeepSeek 等），利用 `response_format` 强制模型填充 Schema。
-* **输出**: `BaseModel Instance` (填充好的结构化数据对象)。
-
-### 4. 可视化渲染器 (`src/visualization`)
-
-实现确定性的模型到文本 (M2T) 转换。
-
-* **核心文件**: `puml_generator.py`
-* **输入**: `BaseModel Instance` (结构化数据)。
-* **处理**: 遍历对象属性，按照 PlantUML 语法生成组件 (`component`)、接口 (`interface`) 和注释 (`note`)。
-* **输出**: `.puml` 源代码字符串。
+> 你原来的「SchemaSynthesizer + LLMExtractor」仍保留为 `extract` 子命令（可作为 baseline 或做结构化信息提取），但本文实验的主线是 `audit/experiment`。
 
 ---
 
-## 📂 项目结构 (Project Structure)
+## 1. 目录结构
 
-```text
-AutoVis-KGSE/
-├── config/
-│   └── config.yaml          # 核心配置文件 (API Key, Neo4j Auth)
-├── data/
-│   ├── input_arxml/         # [Input] 放置待测试的 ARXML 文件
-│   ├── output_json/         # [Output] 生成的中间结构化数据 (.json)
-│   └── output_diagrams/     # [Output] 生成的架构图代码 (.puml)
-├── src/
-│   ├── kg/
-│   │   └── neo4j_connector.py  # KG 交互模块
-│   ├── extraction/
-│   │   ├── schema_builder.py   # 动态 Schema 合成算法
-│   │   └── llm_agent.py        # LLM 调用与结构化解析
-│   ├── visualization/
-│   │   └── puml_generator.py   # PlantUML 渲染逻辑
-│   └── utils/
-│       └── file_handler.py     # 文件读写工具
-├── main.py                     # 程序入口
-├── requirements.txt            # Python 依赖
-└── README.md                   # 项目文档
-
+```
+autovis_audit_refactor/
+  autovis/
+    kg/                 # TBox+K（Neo4j）检索
+    abox/               # ARXML -> FactBank（ABox）
+    linking/            # Task-0: meta-model linking
+    norms/              # Task-1: canonicalization + perturbation（不改 KG）
+    generation/         # Task-3: claim-level dual-citation 生成
+    validation/         # Task-4: validator（existence + support）
+    experiments/        # M1~M4 的数据格式、指标与 runner
+    extraction/         # 兼容原型：schema 合成 + LLM 结构化抽取
+    visualization/      # 可选：puml 生成（最小 stub）
+  datasets/             # 实验数据（jsonl）
+  data/
+    input_arxml/        # ARXML 输入
+    output_json/        # 输出
+  main.py               # CLI 入口（audit / experiment / extract）
+  config/config.yaml    # 你已有的配置：Neo4j / LLM（不改密钥与地址）
 ```
 
 ---
 
-## 🚀 快速开始 (Quick Start)
+## 2. 核心概念对照论文
 
-### 1. 环境准备
+| 论文模块 | 代码模块 | 说明 |
+|---|---|---|
+| Task-0 Meta-model Linking | `autovis/linking/meta_model_linker.py` | 将问题中的术语对齐到 TBox（Class/Attribute） |
+| Task-1 Canonicalization | `autovis/norms/canonicalize.py` | 把 KG 里的 `Constraint` 节点字段整理成可消费的规范对象（不改 KG） |
+| Task-2 Dual-Channel Retrieval | `autovis/abox/arxml_index.py` + `autovis/kg/neo4j_connector.py` | ABox 事实检索（ARXML 片段）+ TBox+K 规范检索（Constraint） |
+| Task-3 Dual-Citation Generation | `autovis/generation/claim_generator.py` | 逐条 claim 输出 + 强制引用 |
+| Task-4 Validator | `autovis/validation/validator.py` | Existence + Support（heuristic 或 LLM-judge） |
 
-确保已安装 Python 3.9+ 和 Neo4j 数据库（需包含 AUTOSAR 元模型数据）。
+---
+
+## 3. 快速开始
+
+### 3.1 安装依赖
+
+你原型依赖的库保持不变，新增的模块只用到常见依赖：
+
+- `neo4j`
+- `pydantic`
+- `pyyaml`
+- `openai`
+
+> 依赖安装方式按你的项目习惯即可（pip / poetry / conda）。本仓库不强制你改现有环境。
+
+### 3.2 配置
+
+`config/config.yaml` 保持你已有内容（Neo4j 连接与 LLM 配置）。也可用环境变量覆盖：
+
+- `LLM_API_KEY`
+
+---
+
+## 4. 单条问题的可审计问答（audit）
+
+示例（用你仓库的 `ASW_COM.arxml`）：
 
 ```bash
-# 安装依赖
-pip install -r requirements.txt
-
+python main.py audit \
+  --arxml data/input_arxml/ASW_COM.arxml \
+  --question "该 APPLICATION-SW-COMPONENT-TYPE 是否满足某些端口/接口相关约束？给出合规判定并引用证据。"
 ```
 
-### 2. 配置
-
-修改 `config/config.yaml` 文件：
-
-```yaml
-llm:
-  api_key: "your-api-key"      # 填入你的 API Key
-  base_url: "your-proxy-url"   # 如果使用代理
-  model: "gpt-5-mini"          # 或 gpt-4o
-
-neo4j:
-  uri: "neo4j://localhost:7687"
-  password: "your-password"
-
-```
-
-### 3. 准备数据
-
-将你的 ARXML 文件（例如 `complex_01_....arxml`）放入 `data/input_arxml/` 目录。
-
-### 4. 运行
-
-```bash
-python main.py
-
-```
-
-### 5. 查看结果
-
-* **JSON 数据**: 查看 `data/output_json/`，确认提取的结构化信息。
-* **可视化图**: 查看 `data/output_diagrams/`，使用 PlantUML 插件或在线工具渲染生成的 `.puml` 文件。
+输出：
+- 控制台会打印 `decision + answer` 与验证器的 precision；
+- 同时保存一个 `data/output_json/audit_*.json`，其中包含：
+  - `claims[]`：逐条 claim + `fact_refs/norm_refs`
+  - `retrieval.facts[]`：FactBank（含 XPath + XML snippet）
+  - `retrieval.norms[]`：NormBank（来自 KG 的 Constraint，经 canonicalize）
+  - `validation`：existence + support 结果（用于 M3）
 
 ---
 
-## 📊 示例输出 (Example Output)
+## 5. 实验套件（experiment）：M1~M4
 
-**输入 (ARXML 片段):**
+### 5.1 数据集格式（jsonl）
 
-```xml
-<P-PORT-PROTOTYPE>
-    <SHORT-NAME>P_Body_Comfort</SHORT-NAME>
-    <PROVIDED-INTERFACE-TREF>...</PROVIDED-INTERFACE-TREF>
-</P-PORT-PROTOTYPE>
+每行一个 case，例如：
 
+```json
+{
+  "case_id": "C-001",
+  "question": "...",
+  "arxml_path": "data/input_arxml/ASW_COM.arxml",
+  "root_type": "APPLICATION-SW-COMPONENT-TYPE",
+
+  "gold_alignment": ["APPLICATION-SW-COMPONENT-TYPE"],
+  "gold_decision": "unknown",
+
+  "perturbation": {
+    "kind": "C-Threshold",
+    "norm_id": "your_norm_id_here",
+    "params": {"old_value": 10, "new_value": 5},
+    "expected_direction": {"decision_flip": ["non_compliant", "compliant"]}
+  }
+}
 ```
 
-**输出 (PlantUML):**
+关键字段说明：
 
-```plantuml
-@startuml
-component [BodyFunction_Manager] <<Main>> as MainComp
-note right of MainComp
-  **AI Semantic Analysis:**
-  Manages body comfort functions based on provided ports.
-end note
-interface "P_Body_Comfort" as P_Body_Comfort_If
-MainComp -up- P_Body_Comfort_If
-@enduml
+- `gold_alignment`：用于 **M1 Alignment F1**（可选；没有就不算 M1）
+- `gold_decision`：用于 **M2 Compliance Accuracy**（可选；没有就不算 M2）
+- `perturbation`：用于 **M4 / PSF**（可选；没有就不跑扰动）
+  - 注意：这里的扰动只在内存里修改 NormBank，不写回 Neo4j，因此不会破坏 KG。
 
+### 5.2 运行实验
+
+```bash
+python main.py experiment --dataset datasets/example_suite.jsonl --support_mode llm_judge
 ```
+
+结果会保存到 `runs/results_*.json`。
+
+### 5.3 指标定义（代码可复现）
+
+- **M1 Alignment F1**：`autovis/experiments/metrics.py::alignment_metric`
+- **M2 Compliance Accuracy**：`autovis/experiments/metrics.py::compliance_metric`
+- **M3 Claim-level Citation Precision**：来自 validator 的 `support_precision`（若 support=off，则用 `existence_precision`）
+- **M4 PSF**：`autovis/experiments/metrics.py::psf_metric`
+  - 同时检查：结论是否按 expected_direction 变化 + `NormRef` 是否指向被扰动的规范
+
+---
+
+## 6. 一个完整易懂的例子（如何设计实验）
+
+下面给出一个“从 0 到 1 可跑起来”的最小闭环例子 —— 你只需要**把 norm_id 填成 KG 里真实存在的 Constraint id**：
+
+### 6.1 选一个规范（来自 KG）
+
+在 Neo4j 中找一个你关心的 `Constraint`（例如某端口数量、某属性必须存在、某阈值上限等），记下它的 `id`（或 `elementId`）。
+
+### 6.2 写两个样例：原始 + 扰动（同一个问题）
+
+在 `datasets/example_suite.jsonl` 中放两条（或一条带 perturbation 字段）：
+
+1) 原始 case（不写 perturbation）
+2) 扰动 case（perturbation.kind = D-Flip 或 C-Threshold）
+
+expected_direction 给出你希望发生的变化，例如：
+
+- **D-Flip**：must ↔ must not  
+  预期：`decision_flip: [compliant, non_compliant]` 或反之
+- **C-Threshold**：10 → 5  
+  预期：阈值变宽/变严导致 decision 翻转
+- **Scope-Swap**：Concept A → Concept B  
+  预期：若 scope 改了，模型应改用新的 NormRef/解释
+
+### 6.3 你将得到什么输出（用于写论文结果）
+
+- **M3**：每条 claim 都会被验证器判定 supported/unsupported（支持率即 citation precision）
+- **M4/PSF**：扰动后：
+  - 结论是否按预期方向变化
+  - `NormRef` 是否指向被修改的 norm_id  
+  若规范变了但解释/引用不变，则 PSF=0（典型 post-rationalization）
+
+---
+
+## 7. 与你原型代码的关系（保留 + 对齐实验）
+
+你原型的入口逻辑（Schema 合成 + LLM 抽取）仍可运行：
+
+```bash
+python main.py extract --arxml data/input_arxml/ASW_COM.arxml --puml
+```
+
+这部分代码对应你之前的流程：通过 KG 获取 class/attribute 定义并 synthesize Pydantic schema，再用 LLM 输出结构化 JSON。
+fileciteturn0file3L1-L126 fileciteturn0file4L1-L180
+
+但论文实验的主线（审计与忠实度）建议用：
+
+- `audit`：可审计问答 + validator（M3）
+- `experiment`：批量跑 suite（M1~M4）
+
+---
+
+## 8. 常见问题
+
+### Q1: 为什么 FactBank 用 XPath + XML snippet？
+因为审计场景下最重要的是 **人类可复核**。XPath 能精确定位，XML snippet 能让审核者直接检查上下文，不依赖模型“自述”。（ABox 证据不应由 LLM 编造）
+
+### Q2: 为什么 PSF 一定要检查 NormRef？
+只看结论翻转不够：模型可能靠常识/模式猜测翻转，但引用没变 —— 这正是 post-rationalization 的典型形态。
+
+---
+
+## 9. 下一步你可以怎么扩展（不影响本框架）
+
+- 把 `MetaModelLinker` 从 lexical baseline 换成你论文写的 Bi-Encoder + Cross-Encoder；
+- 把 validator 的 support check 从 LLM-judge 换成更可控的 NLI/规则引擎；
+- 用你 KG 的真实约束，构造 Ambiguity/Compliance/Perturbed 三套 case，并填上 gold labels，得到可直接写论文的表格结果。

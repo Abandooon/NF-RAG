@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.venv/
+venv/
+.env
+.DS_Store
+runs/
+data/output_json/
+data/output_diagrams/
+config/config.yaml

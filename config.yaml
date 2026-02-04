@@ -1,0 +1,38 @@
+llm:
+  model: "gpt-5-mini"  # 你指定的 Gemini 模型名称
+  base_url: "https://api.openai-proxy.org/v1" # 代理地址
+  api_key: "sk-FDcLPqAYJeas9C5h5vdKVfFVFh2v4cO99k06zaviDGLLV8UJ"
+  temperature: 0.2
+  max_tokens: 128000 # 对应 max_output_tokens
+  context_window: 400000 # 对应 max_context_tokens
+
+neo4j:
+  uri: "neo4j://127.0.0.1:7687"
+  user: "neo4j"
+  password: "542394665"  # 复用自 config.py
+  database: "autosar"    # 假设数据库名为 autosar，如不同请修改
+
+paths:
+  input_dir: "data/input_arxml"
+  output_json_dir: "data/output_json"
+  output_puml_dir: "data/output_diagrams"
+
+run:
+  # extract | audit
+  mode: "audit"
+
+  # 如果为空：会在 paths.input_dir 下按 input_glob 找第一个 arxml
+  input_file: ""
+  input_glob: "*.arxml"
+
+  # 仅 audit 模式使用
+  question: "检查这个ARXML是否违反任何 MUST/SHALL 约束，并给出可审计证据链（claim-by-claim + Dual-Citation）"
+
+  # llm_judge | heuristic
+  support_mode: "llm_judge"
+
+  # 是否启用一阶段 Planner（QueryPlan）
+  planner_enabled: true
+
+  # 控制台是否打印 plan 摘要
+  print_plan: true
