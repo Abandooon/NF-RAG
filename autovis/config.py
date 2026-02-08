@@ -1,15 +1,14 @@
-from __future__ import annotations
-
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional, Literal
+from typing import Any, Dict, Optional, Literal, List
 import os
 import yaml
 
 
+
 @dataclass(frozen=True)
 class LLMConfig:
-    model: str = "gpt-4o"
+    model: str = "gpt-5"
     base_url: str = "https://api.openai.com/v1"
     api_key: Optional[str] = None
     temperature: float = 0.1
@@ -33,25 +32,55 @@ class PathConfig:
     output_puml_dir: str = "data/output_diagrams"
 
 
-RunMode = Literal["extract", "audit"]
-SupportMode = Literal["llm_judge", "heuristic"]
+
 
 
 @dataclass(frozen=True)
+class PlannerFallbackConfig:
+    profile: str = "compliance_check"
+    topk_norms: int = 20
+    expand_references: bool = True
+    top_k_facts_per_tag: int = 20
+
+    # 与 QueryPlan 的枚举保持一致（models.py 里定义了默认值）:contentReference[oaicite:8]{index=8}
+    id_type_preference: List[str] = field(default_factory=lambda: ["constr", "TPS_SWCT", "other"])
+    constraint_type_priority: List[str] = field(
+        default_factory=lambda: ["definition", "relationship", "existence", "xml_instantiation_example", "other"]
+    )
+
+    # fallback 时 focus_tags 取 available_tags 的前 N 个
+    focus_tag_cap: int = 30
+
+RunMode = Literal["extract", "audit"]
+SupportMode = Literal["llm_judge", "heuristic"]
+FactBankMode = Literal["full", "entity"]
+
+@dataclass(frozen=True)
 class RunConfig:
-    # 右键 main.py 直接运行所用的默认参数（全部来自 config.yaml）
     mode: RunMode = "audit"
-    input_file: str = ""        # 为空则自动从 input_dir 里选
+    input_file: str = ""
     input_glob: str = "*.arxml"
     question: str = "Check compliance: does this ARXML violate any MUST/SHALL constraints? Provide auditable evidence."
     support_mode: SupportMode = "llm_judge"
     planner_enabled: bool = True
     print_plan: bool = True
-    # === 新增：Prompt Dump 开关 ===
-    dump_prompts: bool = False
-    dump_prompts_dir: str = ""  # 空则默认用 paths.output_json_dir/prompts
-    dump_prompts_include_fallback: bool = True  # 是否把 JSON mode/fallback 的 prompt 也落盘
 
+    # Prompt dump
+    dump_prompts: bool = False
+    dump_prompts_dir: str = ""
+    dump_prompts_include_fallback: bool = True
+
+    # ✅ 新增：FactBank 构建模式（full/entity）
+    factbank_mode: FactBankMode = "entity"
+
+    # ✅ 新增：planner 可见 tag 数量上限（替换 main.py 里写死的 120）:contentReference[oaicite:9]{index=9}
+    planner_tag_cap: int = 160
+
+    # ✅ 新增：entity slicing 配置（兼容从 run.entity 或 根级 entity 读取）:contentReference[oaicite:10]{index=10}
+    entity: Dict[str, Any] = field(default_factory=dict)
+
+    # ✅ 新增：planner 失败时的 fallback QueryPlan 参数
+    fallback_plan: PlannerFallbackConfig = field(default_factory=PlannerFallbackConfig)
 
 @dataclass(frozen=True)
 class AppConfig:
@@ -59,6 +88,9 @@ class AppConfig:
     neo4j: Neo4jConfig
     paths: PathConfig
     run: RunConfig
+    # 新增：实体切分配置（允许为空）
+    entity: Dict[str, Any] = None
+
 
 
 def _normalize_base_url(url: str) -> str:
@@ -115,6 +147,7 @@ def _candidate_config_paths(config_path: Optional[str]) -> list[Path]:
     return uniq
 
 
+# ===== replace in autovis/config.py: load_config =====
 def load_config(config_path: Optional[str] = None) -> AppConfig:
     raw: Dict[str, Any] = {}
 
@@ -133,6 +166,13 @@ def load_config(config_path: Optional[str] = None) -> AppConfig:
     neo_raw = raw.get("neo4j", {}) or {}
     paths_raw = raw.get("paths", {}) or {}
     run_raw = raw.get("run", {}) or {}
+
+    # ✅ 兼容两种放法：顶层 entity 或 run.entity
+    entity_raw = raw.get("entity")
+    if entity_raw is None:
+        entity_raw = run_raw.get("entity")
+    if not isinstance(entity_raw, dict):
+        entity_raw = None
 
     api_key = os.getenv("LLM_API_KEY") or llm_raw.get("api_key")
 
@@ -158,6 +198,26 @@ def load_config(config_path: Optional[str] = None) -> AppConfig:
         output_puml_dir=paths_raw.get("output_puml_dir", "data/output_diagrams"),
     )
 
+    # ✅ 兼容：entity 既可能在 run.entity，也可能像你现在这样在根级 entity :contentReference[oaicite:12]{index=12}
+    entity_raw = (run_raw.get("entity") or raw.get("entity") or {}) or {}
+
+    fb_raw = (run_raw.get("fallback_plan") or {}) or {}
+    fallback_plan = PlannerFallbackConfig(
+        profile=fb_raw.get("profile", PlannerFallbackConfig.profile),
+        topk_norms=int(fb_raw.get("topk_norms", PlannerFallbackConfig.topk_norms)),
+        expand_references=bool(fb_raw.get("expand_references", PlannerFallbackConfig.expand_references)),
+        top_k_facts_per_tag=int(fb_raw.get("top_k_facts_per_tag", PlannerFallbackConfig.top_k_facts_per_tag)),
+        id_type_preference=list(fb_raw.get("id_type_preference", PlannerFallbackConfig().id_type_preference)),
+        constraint_type_priority=list(
+            fb_raw.get("constraint_type_priority", PlannerFallbackConfig().constraint_type_priority)),
+        focus_tag_cap=int(fb_raw.get("focus_tag_cap", PlannerFallbackConfig.focus_tag_cap)),
+    )
+
+    # ✅ 如果用户没显式写 factbank_mode：有 entity 配置就默认 entity，否则 full
+    factbank_mode = run_raw.get("factbank_mode")
+    if not factbank_mode:
+        factbank_mode = "entity" if entity_raw else "full"
+
     run = RunConfig(
         mode=run_raw.get("mode", "audit"),
         input_file=run_raw.get("input_file", "") or "",
@@ -167,10 +227,15 @@ def load_config(config_path: Optional[str] = None) -> AppConfig:
         planner_enabled=bool(run_raw.get("planner_enabled", True)),
         print_plan=bool(run_raw.get("print_plan", True)),
 
-        # 新增
         dump_prompts=bool(run_raw.get("dump_prompts", False)),
         dump_prompts_dir=str(run_raw.get("dump_prompts_dir", "")) or "",
         dump_prompts_include_fallback=bool(run_raw.get("dump_prompts_include_fallback", True)),
+
+        factbank_mode=factbank_mode,
+        planner_tag_cap=int(run_raw.get("planner_tag_cap", 160)),
+        entity=entity_raw,
+        fallback_plan=fallback_plan,
     )
 
-    return AppConfig(llm=llm, neo4j=neo, paths=paths, run=run)
+    return AppConfig(llm=llm, neo4j=neo, paths=paths, run=run, entity=entity_raw)
+

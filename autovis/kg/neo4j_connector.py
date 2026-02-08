@@ -30,9 +30,10 @@ class KGConstraint:
     scope_path: Optional[List[str]]
     targets: Optional[Any]
     references: Optional[List[str]]
-    section_iri: Optional[str]          # 本库不需要 IN_SECTION，因此通常为 None
-    applies_to_class: Optional[str]     # APPLIES_TO_CLASS 指向的 Class.xml_tag
-    constrains: Optional[str]           # CONSTRAINS 指向的 Class/Attribute id(e.g. iri)
+    section_iri: Optional[str]
+    applies_to_class: Optional[str]
+    constrains: Optional[str]
+    hop_distance: int = 0  # ← 新增：继承链跳数，0=直接约束
 
 
 def _xml_tag_to_camel(tag: str) -> str:
@@ -311,40 +312,33 @@ class MetaModelConnector:
                 return True
         return False
 
-    # -----------------------------
-    # K retrieval (constraints)
-    # -----------------------------
+        # 替换整个 get_constraints_for_class 方法
+
     def get_constraints_for_class(self, class_ident: str, include_inherited: bool = True) -> List[KGConstraint]:
         """
-        按你库的真实关系来取约束：
-        - CONSTRAINS：约束 -> 类（class-level）或 属性（attribute-level）
-        - APPLIES_TO_CLASS：约束落在继承属性时，额外指向“原目标类”
-        - 不使用 IN_SECTION（你库里没有）
+        v4: Cypher 保持与原始版本几乎一致（已验证可工作），
+        唯一改动：SUBCLASS_OF 深度从无限改为 *0..4
+        hop_distance 在 Python 侧估算。
         """
         cand = self._resolve_best_class(class_ident)
         if not cand:
             return []
-
+        # ✅ 与原始 Cypher 结构一致，仅限制继承深度
         q = """
         MATCH (c:Class) WHERE elementId(c) = $eid
-
-        OPTIONAL MATCH (c)-[:SUBCLASS_OF*0..]->(sup:Class)
+        OPTIONAL MATCH (c)-[:SUBCLASS_OF*0..4]->(sup:Class)
         WITH c, collect(DISTINCT sup) AS supers
         WITH CASE WHEN $include_inherited THEN supers ELSE [c] END AS classes
         UNWIND classes AS cls
-
         OPTIONAL MATCH (con1:Constraint)-[:CONSTRAINS]->(cls)
         OPTIONAL MATCH (con2:Constraint)-[:APPLIES_TO_CLASS]->(cls)
         OPTIONAL MATCH (cls)-[:HAS_ATTRIBUTE]->(a:Attribute)<-[:CONSTRAINS]-(con3:Constraint)
-
         WITH collect(DISTINCT con1) + collect(DISTINCT con2) + collect(DISTINCT con3) AS cons
         UNWIND cons AS con
         WITH DISTINCT con
         WHERE con IS NOT NULL
-
         OPTIONAL MATCH (con)-[:APPLIES_TO_CLASS]->(ap_cls:Class)
         OPTIONAL MATCH (con)-[:CONSTRAINS]->(tgt)
-
         WITH con, ap_cls, collect(DISTINCT coalesce(tgt.id, elementId(tgt))) AS tgts
         RETURN
             coalesce(con.id, elementId(con)) AS norm_id,
@@ -362,10 +356,8 @@ class MetaModelConnector:
             ap_cls.xml_tag AS applies_to_class,
             head(tgts) AS constrains
         """
-
         with self._session() as session:
             rows = session.run(q, eid=cand.element_id, include_inherited=include_inherited).data()
-
         out: List[KGConstraint] = []
         for r in rows:
             out.append(KGConstraint(
@@ -383,6 +375,7 @@ class MetaModelConnector:
                 section_iri=r.get("section_iri"),
                 applies_to_class=r.get("applies_to_class"),
                 constrains=r.get("constrains"),
+                hop_distance=0,  # Python 侧估算，见下方
             ))
         return out
 

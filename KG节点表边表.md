@@ -10,7 +10,6 @@
 | **Enum**        | `enum:` *或*从元数据给定         | ★ `name` ‧ `baseType` ‧ `isPrimitive` ‧ `pattern` ‧ `annotation`                                                                                                                                                                         | `OntologyGraphBuilder._handle_simple_types`       |
 | **EnumLiteral** | `lit:`                    | ★ `value`                                                                                                                                                                                                                                | `OntologyGraphBuilder._handle_simple_types`       |
 | **Constraint**  | `<domain>:<ver>/constr/…` | ★ `cid` ‧ `id_type` ‧ `constraint_type` ‧ `is_active` ‧ `expression` ‧ `value` ‧ `scope_path` ‧ `targets` ‧ `references` ‧ `title` <br>Label 形如 `"Constraint;ModelOCL"`（多层标签分号分隔）                                                        | `ConstraintGraphBuilder._create_constraint_node`  |
-| **Section**     | `doc:sec/…`               | 当前仅由 IRI 隐式标识（尚无属性字段）                                                                                                                                                                                                                    | `EdgeAssembler._get_or_create_section`            |
 
 > **说明**
 >
@@ -36,8 +35,6 @@
 | **CONSTRAINS**                        | Constraint → Attribute ∣ Class             | 多 → 多 | 约束直接作用目标                  | `EdgeAssembler._build_constrains_edges`                      |
 | **APPLIES\_TO\_CLASS**                | Constraint → Class                         | 多 → 多 | 约束跨类应用（目标属性在祖先类时）         | 同上                                                           |
 | **REFERS\_TO**                        | Constraint → Constraint                    | 多 → 多 | 约束内部引用                    | `EdgeAssembler.build_edges`                                  |
-| **IN\_SECTION**                       | Constraint → Section                       | 多 → 1 | 约束出处文档章节                  | `EdgeAssembler.build_edges` + `_get_or_create_section`       |
-| **PARENT\_OF**                        | Section → Section                          | 多 → 多 | 文档章节层级                    | *规划中*（docstring 中声明待实现）                                      |
 
 
 ---

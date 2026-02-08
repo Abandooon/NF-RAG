@@ -71,6 +71,22 @@ class QueryPlanner:
             available_tags: List[str],
             response_schema: Type[BaseModel] = QueryPlan,
     ) -> Optional[QueryPlan]:
+        # --- ✅ 动态 Schema：强制 focus_tags 只能从 available_tags 枚举中选择 ---
+        if available_tags:
+            FocusTag = Literal.__getitem__(tuple(available_tags))  # runtime build Literal["A","B",...]
+            dyn_name = f"QueryPlanDyn_{abs(hash(tuple(available_tags))) % 100000000}"
+            response_schema = create_model(
+                dyn_name,
+                __base__=response_schema,
+                focus_tags=(
+                    List[FocusTag],
+                    Field(
+                        default_factory=list,
+                        description="Subset of observed ARXML tags to focus on (MUST be from provided available_tags)."
+                    )
+                )
+            )
+
         system_prompt = """
     You are a safe retrieval planner for regulated engineering QA.
 
@@ -115,7 +131,25 @@ class QueryPlanner:
                 response_format=response_schema,
                 temperature=self.temperature,
             )
-            return completion.choices[0].message.parsed
+            parsed = completion.choices[0].message.parsed
+
+            # ✅ 保存 Stage-1 LLM response
+            if self.dump_prompts:
+                try:
+                    raw_content = completion.choices[0].message.content or ""
+                    _dump_prompt(
+                        stage="stage1_response",
+                        system_prompt="",
+                        user_payload={"raw_response": raw_content},
+                        messages=[{"role": "assistant", "content": raw_content}],
+                        enabled=True,
+                        out_dir=self.dump_dir,
+                        extra={"model": self.model, "parsed_profile": getattr(parsed, "profile", None)},
+                    )
+                except Exception as e:
+                    print(f"   [ResponseDump] stage1 save failed: {e}")
+
+            return parsed
         except Exception as e:
             print(f"[Warn] QueryPlanner structured parse failed: {e}. Falling back to JSON mode.")
 
@@ -126,8 +160,6 @@ class QueryPlanner:
                 fallback_system = system_prompt + "\n\nYou MUST follow this JSON Schema:\n" + json.dumps(
                     schema_json, ensure_ascii=False, indent=2
                 )
-
-                # ✅ 关键修复：dump 的 messages 必须和实际请求的 messages 完全一致
                 messages = [
                     {"role": "system", "content": fallback_system},
                     {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
@@ -151,7 +183,22 @@ class QueryPlanner:
                 )
                 text = resp.choices[0].message.content or ""
                 data = self._repair_and_parse_json(text)
-                return response_schema.model_validate(data)
+                result = response_schema.model_validate(data)
+
+                if self.dump_prompts:
+                    try:
+                        _dump_prompt(
+                            stage=f"stage1_response_fallback{attempt + 1}",
+                            system_prompt="",
+                            user_payload={"raw_response": text, "parsed": data},
+                            messages=[{"role": "assistant", "content": text}],
+                            enabled=True,
+                            out_dir=self.dump_dir,
+                            extra={"model": self.model, "attempt": attempt + 1},
+                        )
+                    except Exception:
+                        pass
+                return result
             except Exception as e:
                 print(f"[Error] QueryPlanner JSON mode attempt {attempt + 1} failed: {e}")
                 if attempt < self.max_retries - 1:
@@ -247,6 +294,160 @@ class ClaimGenerator:
         )
         return AnswerIdx
 
+    def _make_evidence_index_schema(self, evidence_n: int):
+        """
+        Single-channel schema:
+          - claim.evidence_ref_idx constrained to [0..evidence_n-1]
+        """
+        from typing import List, Optional, Dict, Any, Literal
+        from pydantic import BaseModel, Field, create_model, conint
+
+        def _mk_int_literal(n: int):
+            return Literal.__getitem__(tuple(range(max(1, n))))
+
+        if evidence_n <= 2000:
+            EvidenceIdx = _mk_int_literal(evidence_n)
+        else:
+            EvidenceIdx = conint(ge=0, le=max(0, evidence_n - 1))
+
+        SingleClaim = create_model(
+            "SingleClaim",
+            claim=(str, ...),
+            evidence_ref_idx=(List[EvidenceIdx], Field(default_factory=list)),
+        )
+        SingleBundle = create_model(
+            "SingleBundle",
+            answer=(str, ...),
+            decision=(str, ...),
+            claims=(List[SingleClaim], ...),
+        )
+        return SingleBundle
+
+    def generate_single_channel(
+            self,
+            question: str,
+            facts,
+            norms,
+            aligned_concepts=None,
+            style: str = "direct_context",
+    ):
+        """
+        Baseline generator:
+        - 不显式区分 FactBank vs NormBank（single EvidenceBank）
+        - 不强制 dual-citation
+        - 仍输出 AnswerBundle，并把 evidence_ref_idx 映射回 fact_refs / norm_refs
+        """
+        if facts is None:
+            facts = []
+        if norms is None:
+            norms = []
+        evidence = []
+        for i, f in enumerate(facts):
+            evidence.append({
+                "idx": len(evidence),
+                "kind": "fact",
+                "fact_id": f.fact_id,
+                "tag": f.tag,
+                "xpath": f.xpath,
+                "text": f.text,
+            })
+        for j, n in enumerate(norms):
+            evidence.append({
+                "idx": len(evidence),
+                "kind": "norm",
+                "norm_id": n.norm_id,
+                "title": getattr(n, "title", ""),
+                "scope": getattr(n, "scope", ""),
+                "requirement": getattr(n, "requirement", ""),
+                "raw": getattr(n, "raw", None),
+            })
+
+        schema = self._make_evidence_index_schema(len(evidence))
+        system_prompt = f"""
+    Youare an auditor-grade assistant.
+    Thi is BASELINE style: {style}.
+    Evience is provided as ONE combined EvidenceBank (no explicit Fact vs Norm separation).
+    Cit evidence by indices only:
+    - Ech claim SHOULD include evidence_ref_idx (0-based).
+    - Otput ONLY valid JSON matching the provided schema.
+    Decsion labels: compliant / non_compliant / unknown
+    """.strip()
+        user_payload = {
+            "question": question,
+            "EvidenceBank": evidence,
+            "AlignedConcepts(optional)": aligned_concepts or [],
+            "OutputSchema": schema.model_json_schema(),
+        }
+        try:
+            completion = self.client.beta.chat.completions.parse(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+                ],
+                response_format=schema,
+                temperature=self.temperature,
+            )
+            parsed = completion.choices[0].message.parsed
+        except Exception as e:
+            print(f"[Warn] single-channel structured parse failed: {e}")
+            return None
+        # evidence idx -> fact_refs / norm_refs
+        out_claims = []
+        for c in parsed.claims:
+            idxs = list(getattr(c, "evidence_ref_idx", []) or [])
+            fact_refs = []
+            norm_refs = []
+            for idx in idxs:
+                try:
+                    item = evidence[int(idx)]
+                except Exception:
+                    continue
+                if item.get("kind") == "fact":
+                    fid = item.get("fact_id")
+                    if fid:
+                        fact_refs.append(fid)
+                elif item.get("kind") == "norm":
+                    nid = item.get("norm_id")
+                    if nid:
+                        norm_refs.append(nid)
+            out_claims.append({
+                "claim": c.claim,
+                "fact_refs": fact_refs,
+                "norm_refs": norm_refs,
+            })
+        # ✅ 构造 AnswerBundle（按你项目里 AnswerBundle 字段名）
+        return AnswerBundle(
+            answer=parsed.answer,
+            decision=parsed.decision,
+            claims=out_claims,
+            aligned_concepts=aligned_concepts or [],
+        )
+
+    def plan_sql(self, question: str, schema_hint: str) -> str:
+        """
+        B3 Text-to-SQL: return a single SELECT statement, no semicolons.
+        """
+        system_prompt = """
+You write SQL for SQLite.
+Return ONLY ONE SELECT statement (no semicolons, no comments).
+You MUST include fact_id in the SELECT list so the caller can map rows back to evidence.
+""".strip()
+        user_prompt = {
+            "question": question,
+            "schema": schema_hint,
+        }
+        completion = self.client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": json.dumps(user_prompt, ensure_ascii=False)},
+            ],
+            temperature=0.0,
+        )
+        sql = completion.choices[0].message.content.strip()
+        return sql
+
     def _postprocess_to_ids(self, parsed: BaseModel, facts: List[Fact], norms: List[CanonicalNorm]) -> AnswerBundle:
         fact_ids = [f.fact_id for f in facts]
         norm_ids = [n.norm_id for n in norms]
@@ -341,27 +542,34 @@ class ClaimGenerator:
         idx_schema = self._make_index_schema(len(facts), len(norms))
 
         system_prompt = """
-You are an auditor-grade assistant for regulated engineering models.
-Your goal is NOT just to be correct, but to be auditable.
+        You are an auditor-grade assistant for regulated engineering models.
+        Your goal is NOT just to be correct, but to be auditable.
 
-Hard constraints (STRICT):
-1) Claim-level Dual-Citation (IDX version):
-   - Every claim MUST include fact_ref_idx and norm_ref_idx.
-   - fact_ref_idx must be indices into FactBank (0-based).
-   - norm_ref_idx must be indices into NormBank (0-based).
-   - If a claim genuinely needs only one side, still provide the other side as an empty list,
-     AND explain briefly in the claim text why.
-2) No hallucinated citations:
-   - You MUST NOT output any ids. Only use indices.
-   - Indices MUST be within range and MUST match the schema enum/range.
-3) Evidence-grounded:
-   - Claims must be supported by the cited evidence.
-4) Output ONLY valid JSON matching the provided schema.
-5) For the 'check' field, if you need to include structured verification results, use the CheckResult schema with fields: check_type, expected, actual, status, details.
+        Hard constraints (STRICT):
+        1) Claim-level Dual-Citation (IDX version):
+           - Every claim MUST include fact_ref_idx and norm_ref_idx.
+           - fact_ref_idx must be indices into FactBank (0-based).
+           - norm_ref_idx must be indices into NormBank (0-based).
+           - If a claim genuinely needs only one side, still provide the other side as an empty list,
+             AND explain briefly in the claim text why.
+        2) No hallucinated citations:
+           - You MUST NOT output any ids. Only use indices.
+           - Indices MUST be within range and MUST match the schema enum/range.
+        3) Evidence-grounded:
+           - Claims must be supported by the cited evidence.
+        4) Output ONLY valid JSON matching the provided schema.
+        5) For the 'check' field, if you need to include structured verification results, use the CheckResult schema with fields: check_type, expected, actual, status, details.
 
-Decision labels:
-- compliant / non_compliant / unknown
-""".strip()
+        NormBank structure:
+        - NormBank contains two types of norms:
+          1) Real constraints (id_type like TPS_SWCT/constr/additional_binding): authoritative rules from the AUTOSAR specification. These are the PREFERRED citation targets.
+          2) Meta definitions (id_type = meta_description): class descriptions from the meta-model, providing context only.
+        - When a claim involves a rule or requirement, prefer citing real constraints over meta definitions.
+        - Meta definitions should be cited for explaining what a concept means, not for compliance assertions.
+
+        Decision labels:
+        - compliant / non_compliant / unknown
+        """.strip()
 
         user_prompt = {
             "question": question,
@@ -399,6 +607,29 @@ Decision labels:
             )
 
             parsed = completion.choices[0].message.parsed
+
+            # ✅ 保存 Stage-2 LLM response
+            if self.dump_prompts:
+                try:
+                    raw_content = completion.choices[0].message.content or ""
+                    _dump_prompt(
+                        stage="stage2_response",
+                        system_prompt="",
+                        user_payload={"raw_response": raw_content},
+                        messages=[{"role": "assistant", "content": raw_content}],
+                        enabled=True,
+                        out_dir=self.dump_dir,
+                        extra={
+                            "model": self.model,
+                            "facts": len(facts),
+                            "norms": len(norms),
+                            "claims": len(parsed.claims) if hasattr(parsed, "claims") else "?",
+                            "decision": getattr(parsed, "decision", None),
+                        },
+                    )
+                except Exception as e:
+                    print(f"   [ResponseDump] stage2 save failed: {e}")
+
             return self._postprocess_to_ids(parsed, facts, norms)
         except Exception as e:
             print(f"[Warn] IDX structured parse failed: {e}. Falling back to JSON mode.")
@@ -436,6 +667,20 @@ Decision labels:
                 text = resp.choices[0].message.content or ""
                 data = self._repair_and_parse_json(text)
                 parsed = idx_schema.model_validate(data)
+
+                if self.dump_prompts:
+                    try:
+                        _dump_prompt(
+                            stage=f"stage2_response_fallback{attempt + 1}",
+                            system_prompt="",
+                            user_payload={"raw_response": text, "parsed": data},
+                            messages=[{"role": "assistant", "content": text}],
+                            enabled=True,
+                            out_dir=self.dump_dir,
+                            extra={"model": self.model, "attempt": attempt + 1},
+                        )
+                    except Exception:
+                        pass
                 return self._postprocess_to_ids(parsed, facts, norms)
             except Exception as e:
                 print(f"[Error] ClaimGenerator JSON mode attempt {attempt + 1} failed: {e}")
@@ -460,8 +705,20 @@ Decision labels:
         ] if facts else []
 
         norm_bank = [
-            {"norm_id": n.norm_id, "title": n.title, "severity": n.severity, "scope": n.scope,
-             "condition": n.condition, "requirement": n.requirement, "check_hint": n.check_hint}
+            {
+                "norm_id": n.norm_id,
+                "title": n.title,
+                "constraint_type": n.raw.get("constraint_type") if n.raw else None,
+                "id_type": n.raw.get("id_type") if n.raw else None,
+                "severity": n.severity,
+                "scope": n.scope,
+                "condition": n.condition,
+                "requirement": n.requirement,
+                "expression": n.raw.get("expression") if n.raw else None,  # ✅ 新增
+                "value": n.raw.get("value") if n.raw else None,  # ✅ 新增
+                "applies_to_class": n.raw.get("applies_to_class") if n.raw else None,  # ✅ 新增
+                "check_hint": n.check_hint,
+            }
             for n in norms
         ] if norms else []
 
