@@ -40,9 +40,13 @@ class AuditPipeline:
 
     def __init__(self, config_path: str = "config/config.yaml"):
         self.config_path = config_path
+        # 新增：加载并保存完整配置
+        from autovis.config import load_config
+        self.config = load_config(config_path)  # 保存 AppConfig 对象
+
         self.kg = MetaModelConnector(config_path=config_path)
         self.linker = MetaModelLinker(self.kg)
-        self.planner = QueryPlanner(config_path=config_path)  # ✅ 新增
+        self.planner = QueryPlanner(config_path=config_path)
         self.generator = ClaimGenerator(config_path=config_path)
         self.validator = CitationValidator(config_path=config_path, support_mode="llm_judge")
 
@@ -94,6 +98,27 @@ class AuditPipeline:
         if any(b in low for b in bad):
             raise ValueError("Disallowed keyword in SQL")
         return sql
+
+    def _cfg_to_dict(self) -> dict:
+        """将 AppConfig 转为 canonicalize 期望的字典格式"""
+        cfg = self.config
+        return {
+            'retrieval': {
+                'strategy': cfg.retrieval.strategy,
+                'max_inheritance_hops': cfg.retrieval.max_inheritance_hops,
+                'distance_penalty_per_hop': cfg.retrieval.distance_penalty_per_hop,
+                'vector': {
+                    'model': cfg.retrieval.vector.model,
+                    'cache_enabled': cfg.retrieval.vector.cache_enabled,
+                    'cache_dir': cfg.retrieval.vector.cache_dir
+                },
+                'weights': dict(cfg.retrieval.weights),
+                'type_priorities': dict(cfg.retrieval.type_priorities)
+            },
+            'llm': {'api_key': cfg.llm.api_key},
+            'paths': {'output_json_dir': cfg.paths.output_json_dir},
+            'run': {'dump_prompts': getattr(cfg.run, 'dump_prompts', False)}
+        }
 
     def run(
             self,
@@ -192,12 +217,12 @@ class AuditPipeline:
             }
 
             norms = select_and_canonicalize_norms(
-                kg=self.kg,
+                kg_connector=self.kg,
                 class_tags=class_tags,
-                plan=plan,
-                context=context,
+                query_plan=plan,
+                query=question,  # 新增
+                config=self._cfg_to_dict()  # 新增
             )
-
         norm_index = {n.norm_id: n for n in norms}
 
         # Task-3 generation（原方法：dual-citation）
@@ -251,7 +276,11 @@ class AuditPipeline:
             class_tags = [c.xml_tag for c in concepts if getattr(c, "kind", None) == "Class" and getattr(c, "xml_tag", None)]
             if not class_tags:
                 class_tags = [root_type]
-            norms = select_and_canonicalize_norms(self.kg, class_tags, plan, context={"root_type": root_type})
+            norms = select_and_canonicalize_norms(
+                self.kg, class_tags, plan,
+                query=question,  # 新增
+                config=self._cfg_to_dict()  # 新增
+            )
 
         norm_index = {n.norm_id: n for n in norms}
 
@@ -305,7 +334,11 @@ class AuditPipeline:
             class_tags = [c.xml_tag for c in concepts if getattr(c, "kind", None) == "Class" and getattr(c, "xml_tag", None)]
             if not class_tags:
                 class_tags = [root_type]
-            norms_pool = select_and_canonicalize_norms(self.kg, class_tags, plan, context={"baseline": "naive_rag"})
+            norms_pool = select_and_canonicalize_norms(
+                self.kg, class_tags, plan,
+                query=question,  # 新增
+                config=self._cfg_to_dict()  # 新增
+            )
 
         # 合并成 chunk 池（保持 id，便于映射回 fact_refs/norm_refs）
         chunks = []

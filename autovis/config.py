@@ -32,6 +32,36 @@ class PathConfig:
     output_puml_dir: str = "data/output_diagrams"
 
 
+@dataclass(frozen=True)
+class VectorConfig:
+    model: str = "text-embedding-3-small"
+    cache_enabled: bool = True
+    cache_dir: str = "data/embeddings"
+
+    # ✅ Embedding 专用配置（支持你 YAML 的 key/url/url2）
+    api_key: Optional[str] = None
+    base_url: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class RetrievalConfig:
+    strategy: str = "hybrid"  # baseline | hybrid
+    max_inheritance_hops: int = 3
+    distance_penalty_per_hop: float = 0.25
+    vector: VectorConfig = field(default_factory=VectorConfig)
+    weights: Dict[str, float] = field(default_factory=lambda: {
+        'vector_sim': 0.4,
+        'structure_dist': 0.4,
+        'type_bonus': 0.2
+    })
+    type_priorities: Dict[str, float] = field(default_factory=lambda: {
+        'Definition': 1.0,
+        'Rule': 0.8,
+        'Cardinality': 0.7,
+        'Invariant': 0.6,
+        'Existence': 0.5,
+        'default': 0.3
+    })
 
 
 
@@ -88,8 +118,8 @@ class AppConfig:
     neo4j: Neo4jConfig
     paths: PathConfig
     run: RunConfig
-    # 新增：实体切分配置（允许为空）
     entity: Dict[str, Any] = None
+    retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)  # 新增
 
 
 
@@ -237,5 +267,46 @@ def load_config(config_path: Optional[str] = None) -> AppConfig:
         fallback_plan=fallback_plan,
     )
 
-    return AppConfig(llm=llm, neo4j=neo, paths=paths, run=run, entity=entity_raw)
+    retrieval_raw = raw.get("retrieval", {}) or {}
+    vector_raw = retrieval_raw.get("vector", {}) or {}
+
+    # ✅ 允许 Embedding 独立 key / base_url（优先环境变量，其次 YAML）
+    embedding_key = (
+            os.getenv("EMBEDDING_API_KEY")
+            or vector_raw.get("api_key")
+            or vector_raw.get("key")
+    )
+
+    embedding_url = (
+            os.getenv("EMBEDDING_BASE_URL")
+            or vector_raw.get("base_url")
+            or vector_raw.get("url2")  # 你配置里更“完整”的那个
+            or vector_raw.get("url")
+    )
+
+    vector_cfg = VectorConfig(
+        model=vector_raw.get("model", "text-embedding-3-small"),
+        cache_enabled=bool(vector_raw.get("cache_enabled", True)),
+        cache_dir=vector_raw.get("cache_dir", "data/embeddings"),
+        api_key=embedding_key,
+        base_url=_normalize_base_url(embedding_url) if embedding_url else None,
+    )
+
+    retrieval = RetrievalConfig(
+        strategy=retrieval_raw.get("strategy", "baseline"),
+        max_inheritance_hops=int(retrieval_raw.get("max_inheritance_hops", 3)),
+        distance_penalty_per_hop=float(retrieval_raw.get("distance_penalty_per_hop", 0.25)),
+        vector=vector_cfg,
+        weights=retrieval_raw.get("weights", RetrievalConfig().weights),
+        type_priorities=retrieval_raw.get("type_priorities", RetrievalConfig().type_priorities)
+    )
+
+    return AppConfig(
+        llm=llm,
+        neo4j=neo,
+        paths=paths,
+        run=run,
+        entity=entity_raw,
+        retrieval=retrieval  # 新增
+    )
 

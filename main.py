@@ -629,7 +629,45 @@ def run_audit(target_file: str, question: str, cfg):
         # ✅ NEW: Pool A(meta:def) 拼接 attribute.description
         "meta_attr_desc": meta_attr_desc,
     }
-    norms = select_and_canonicalize_norms(kg, class_tags, plan, context=norm_context)
+    # 转换 config 为字典格式（因为 canonicalize.py 期望 dict）
+    config_dict = {
+        'retrieval': {
+            'strategy': cfg.retrieval.strategy,
+            'max_inheritance_hops': cfg.retrieval.max_inheritance_hops,
+            'distance_penalty_per_hop': cfg.retrieval.distance_penalty_per_hop,
+            'vector': {
+                'model': cfg.retrieval.vector.model,
+                'cache_enabled': cfg.retrieval.vector.cache_enabled,
+                'cache_dir': cfg.retrieval.vector.cache_dir,
+
+                # ✅ 新增：embedding 专用 key/base_url
+                'api_key': cfg.retrieval.vector.api_key,
+                'base_url': cfg.retrieval.vector.base_url,
+            },
+            'weights': cfg.retrieval.weights,
+            'type_priorities': cfg.retrieval.type_priorities
+        },
+        'llm': {
+            'api_key': cfg.llm.api_key,
+            # ✅ 新增：别再丢 base_url（canonicalize 也可能 fallback 用）
+            'base_url': cfg.llm.base_url,
+        },
+        'paths': {
+            'output_json_dir': cfg.paths.output_json_dir
+        },
+        'run': {
+            'dump_prompts': cfg.run.dump_prompts
+        }
+    }
+
+    norms = select_and_canonicalize_norms(
+        kg_connector=kg,
+        class_tags=class_tags,
+        query_plan=plan,
+        query=question,
+        config=config_dict,
+        norm_context=norm_context  # ✅ 修复：传入上下文（含 meta_attr_desc / focus_tags）
+    )
 
     kg.close()
 

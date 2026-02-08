@@ -107,6 +107,92 @@ class MetaModelConnector:
         self.database = neo.get("database")
         self.driver = GraphDatabase.driver(neo["uri"], auth=(neo["user"], neo["password"]))
 
+    def get_constraints_with_distance(
+            self,
+            class_tags: List[str],
+            max_hops: int = 3,
+            constraint_types: Optional[List[str]] = None
+    ) -> List[Tuple[Dict[str, Any], int]]:
+        """
+        获取约束及其距离信息（含 applies_to_class / targets 用于后续过滤）
+
+        Args:
+            class_tags: 类标签列表
+            max_hops: 最大继承跳数
+            constraint_types: 可选的约束类型过滤
+
+        Returns:
+            List[(constraint_dict, distance), ...]
+            constraint_dict 包含原有字段 + applies_to_class / targets_json / value / cid
+            distance: 0=自身, 1=父类, 2=祖父类, ...
+        """
+        if not class_tags:
+            return []
+
+        query = f"""
+        MATCH (target:Class)
+        WHERE target.xml_tag IN $tags
+
+        MATCH path = (target)-[:SUBCLASS_OF*0..{max_hops}]->(ancestor)
+        MATCH (norm:Constraint)-[:CONSTRAINS]->(ancestor)
+
+        WHERE ($types IS NULL OR norm.constraint_type IN $types)
+
+        // ---- 新增：获取 applies_to_class ----
+        OPTIONAL MATCH (norm)-[:APPLIES_TO_CLASS]->(ap_cls:Class)
+
+        WITH norm, min(length(path)) AS dist, ap_cls
+        ORDER BY dist ASC, norm.constraint_type
+
+        RETURN DISTINCT
+            norm.id AS id,
+            norm.cid AS cid,
+            norm.constraint_type AS constraint_type,
+            norm.expression AS expression,
+            norm.description AS description,
+            norm.scope_path AS scope_path,
+            norm.id_type AS id_type,
+            norm.value AS value,
+            norm.targets_json AS targets_json,
+            norm.references AS references,
+            ap_cls.xml_tag AS applies_to_class,
+            dist
+        """
+
+        with self.driver.session(database=self.database) as session:
+            result = session.run(
+                query,
+                tags=class_tags,
+                types=constraint_types
+            )
+
+            constraints_with_dist = []
+            seen_ids = set()
+            for record in result:
+                nid = record['id']
+                # 同一约束可能因多条继承路径出现多次，保留距离最短的
+                if nid in seen_ids:
+                    continue
+                seen_ids.add(nid)
+
+                constraint_dict = {
+                    'id': nid,
+                    'cid': record['cid'],
+                    'constraint_type': record['constraint_type'],
+                    'expression': record['expression'],
+                    'description': record['description'],
+                    'scope': record['scope_path'],
+                    'id_type': record['id_type'],
+                    'value': record['value'],
+                    'targets_json': record['targets_json'],
+                    'references': record['references'],
+                    'applies_to_class': record['applies_to_class'],
+                }
+                distance = record['dist']
+                constraints_with_dist.append((constraint_dict, distance))
+
+            return constraints_with_dist
+
     def close(self):
         self.driver.close()
 

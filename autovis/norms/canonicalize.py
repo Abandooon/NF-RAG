@@ -5,7 +5,183 @@ import re
 
 from autovis.kg.neo4j_connector import KGConstraint, MetaModelConnector
 from autovis.generation.models import QueryPlan
+import hashlib
+import json
+from pathlib import Path
+from typing import List, Tuple, Dict, Any, Optional
+import numpy as np
 
+# 尝试导入 OpenAI（仅在 hybrid 模式需要）
+try:
+    from openai import OpenAI
+
+    OPENAI_AVAILABLE = True
+except ImportError:
+    OPENAI_AVAILABLE = False
+
+
+class EmbeddingCache:
+    """
+    基于文件系统的 Embedding 缓存
+    Key: sha256(text) -> Value: embedding vector (JSON)
+    """
+
+    def __init__(self, cache_dir: str):
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def _get_key(self, text: str) -> str:
+        """生成缓存键"""
+        return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+    def get(self, text: str) -> Optional[List[float]]:
+        """从缓存读取"""
+        key = self._get_key(text)
+        cache_file = self.cache_dir / f"{key}.json"
+
+        if cache_file.exists():
+            try:
+                with open(cache_file, 'r') as f:
+                    return json.load(f)
+            except Exception:
+                return None
+        return None
+
+    def set(self, text: str, embedding: List[float]) -> None:
+        """写入缓存"""
+        key = self._get_key(text)
+        cache_file = self.cache_dir / f"{key}.json"
+
+        try:
+            with open(cache_file, 'w') as f:
+                json.dump(embedding, f)
+        except Exception:
+            pass  # 缓存失败不影响主流程
+
+
+class OpenAIEmbedder:
+    """
+    OpenAI Embedding 封装（带缓存）
+    """
+
+    def __init__(
+            self,
+            api_key: str,
+            model: str,
+            base_url: Optional[str] = None,  # ✅ 新增
+            cache_dir: Optional[str] = None
+    ):
+        if not OPENAI_AVAILABLE:
+            raise ImportError("OpenAI library not installed. Run: pip install openai")
+
+        # ✅ 支持自定义 base_url（如代理）
+        if base_url:
+            base_url = self._normalize_base_url(base_url)  # ← 添加这一行
+            self.client = OpenAI(api_key=api_key, base_url=base_url)
+        else:
+            self.client = OpenAI(api_key=api_key)
+
+        self.model = model
+        self.cache = EmbeddingCache(cache_dir) if cache_dir else None
+
+
+    def _normalize_base_url(self, url: str) -> str:
+        """规范化 Base URL，确保以 /v1 结尾（如果是 OpenAI 兼容接口）"""
+        if not url:
+            return "https://api.openai.com/v1"
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        if not url.rstrip("/").endswith("/v1") and "azure" not in url:
+            url = url.rstrip("/") + "/v1"
+        return url
+
+    def embed(self, text: str) -> List[float]:
+        """
+        获取单个文本的 embedding（优先从缓存读取）
+        """
+        # 尝试缓存
+        if self.cache:
+            cached = self.cache.get(text)
+            if cached is not None:
+                return cached
+
+        # 调用 API
+        try:
+            response = self.client.embeddings.create(
+                input=[text],
+                model=self.model
+            )
+            embedding = response.data[0].embedding
+
+            # 写入缓存
+            if self.cache:
+                self.cache.set(text, embedding)
+
+            return embedding
+        except Exception as e:
+            # API 调用失败，返回零向量（降级处理）
+            print(f"[Warning] Embedding API failed: {e}")
+            return [0.0] * 1536  # text-embedding-3-small 维度
+
+    def embed_batch(self, texts: List[str]) -> List[List[float]]:
+        """
+        批量获取 embedding（支持缓存）
+        """
+        embeddings = []
+        uncached_texts = []
+        uncached_indices = []
+
+        # 第一遍：检查缓存
+        for i, text in enumerate(texts):
+            if self.cache:
+                cached = self.cache.get(text)
+                if cached is not None:
+                    embeddings.append(cached)
+                    continue
+
+            # 未命中缓存
+            embeddings.append(None)  # 占位
+            uncached_texts.append(text)
+            uncached_indices.append(i)
+
+        # 第二遍：批量请求未缓存的
+        if uncached_texts:
+            try:
+                response = self.client.embeddings.create(
+                    input=uncached_texts,
+                    model=self.model
+                )
+
+                for i, data in enumerate(response.data):
+                    emb = data.embedding
+                    idx = uncached_indices[i]
+                    embeddings[idx] = emb
+
+                    # 写入缓存
+                    if self.cache:
+                        self.cache.set(uncached_texts[i], emb)
+
+            except Exception as e:
+                print(f"[Warning] Batch embedding failed: {e}")
+                # 失败则填充零向量
+                for idx in uncached_indices:
+                    embeddings[idx] = [0.0] * 1536
+
+        return embeddings
+
+
+def cosine_similarity_manual(vec1: List[float], vec2: List[float]) -> float:
+    """
+    手动计算余弦相似度（避免依赖 sklearn）
+    """
+    dot_product = sum(a * b for a, b in zip(vec1, vec2))
+    norm1 = sum(a * a for a in vec1) ** 0.5
+    norm2 = sum(b * b for b in vec2) ** 0.5
+
+    if norm1 == 0 or norm2 == 0:
+        return 0.0
+
+    return dot_product / (norm1 * norm2)
 
 @dataclass
 class CanonicalNorm:
@@ -17,6 +193,8 @@ class CanonicalNorm:
     requirement: Optional[str]
     check_hint: Optional[str]
     raw: Dict[str, Any]
+    # 新增：混合检索的元信息（仅 hybrid 模式有值）
+    metadata: Optional[Dict[str, Any]] = None
 
 
 _SEVERITY_PATTERNS = [
@@ -348,227 +526,397 @@ def select_constraints_for_question(
 
     return top[:k]
 
-def select_and_canonicalize_norms(
-        kg: MetaModelConnector,
+
+def _hybrid_class_relevance_score(
+        constraint_dict: Dict[str, Any],
+        class_tags_upper: set,
+) -> float:
+    """
+    Hybrid 专用：基于 applies_to_class / targets_json 判断约束与查询类的相关性。
+    返回加分/减分值（叠加到 final_score 上）。
+    """
+    bonus = 0.0
+    atc = (constraint_dict.get('applies_to_class') or "").strip().upper()
+
+    if atc:
+        if atc in class_tags_upper:
+            bonus += 0.15          # 精确命中当前查询类
+        else:
+            bonus -= 0.30          # 明确指向无关类（核心过滤：NvBlock 等）
+    # else: applies_to_class 为空 → 不惩罚（通用约束）
+
+    # targets_json 辅助信号
+    targets_json = constraint_dict.get('targets_json')
+    if targets_json and class_tags_upper:
+        target_names = _extract_target_class_names(targets_json)
+        if target_names:
+            target_upper = {n.upper() for n in target_names}
+            overlap = target_upper & class_tags_upper
+            if overlap:
+                bonus += min(0.10, 0.03 * len(overlap))
+            elif target_names:
+                # targets 指向的全是无关类 → 轻度惩罚
+                bonus -= 0.08
+
+    return bonus
+
+
+def _build_meta_def_norms(
+        norm_context: Optional[Dict[str, Any]],
+        kg_connector,
         class_tags: List[str],
-        plan: QueryPlan,
-        context: Optional[Dict[str, Any]] = None,
 ) -> List[CanonicalNorm]:
     """
-    v4 分池 NormBank:
-      Pool A: meta:def（每个类 1 条，独立预算）
-              - ✅ 现在 meta:def 会拼接该类在“本 ARXML 结构里出现过”的 attribute.description（若提供）
-      Pool B: real constraints（独立预算 = max(topk, n_class)）
-    两池不互相挤占。
+    从 norm_context.meta_attr_desc + KG class.description 构造 meta:def 类型的 CanonicalNorm。
+    这些 norm 为 LLM 提供"什么是 X"的语义上下文，不代表合规约束。
     """
-    base_topk = max(1, int(plan.topk_norms))
-    profile = (getattr(plan, "profile", None) or "").strip().lower()
-    focus_set = set(getattr(plan, "focus_tags", None) or [])
+    meta_norms: List[CanonicalNorm] = []
+    seen = set()
 
-    ctx = context or {}
-    # ✅ main.py 传入：kg_class_tag -> list[{xml_tag, xml_wrapper_tag, description, arxml_parent_tag}]
-    meta_attr_desc: Dict[str, List[Dict[str, str]]] = ctx.get("meta_attr_desc") or {}
-
-    n_class = len(class_tags or [])
-    meta_budget = n_class
-    constr_budget = max(base_topk, n_class)
-
-    # 排序: focus classes first
-    ordered: List[str] = []
-    seen_cls: set[str] = set()
-    for t in (class_tags or []):
-        if t in focus_set and t not in seen_cls:
-            ordered.append(t); seen_cls.add(t)
-    for t in (class_tags or []):
-        if t not in seen_cls:
-            ordered.append(t); seen_cls.add(t)
-
-    # =========================================================
-    # Pool A: meta:def（类定义 + 该类在本ARXML中出现过的属性描述）
-    # =========================================================
-    picked_meta: List[CanonicalNorm] = []
-
-    def _format_attr_desc_items(items: List[Dict[str, str]], max_lines: int = 20) -> str:
-        """
-        items: [{"xml_tag": "...", "xml_wrapper_tag": "...", "description": "...", "arxml_parent_tag": "..."}]
-        """
-        if not items:
-            return ""
-        # 去重：同一类下的 (xml_tag, wrapper, desc) 只保留一次
-        seen = set()
-        lines: List[str] = []
-        for it in items:
-            xml_tag = (it.get("xml_tag") or "").strip()
-            if not xml_tag:
-                continue
-            wrap = (it.get("xml_wrapper_tag") or "").strip()
-            desc = (it.get("description") or "").strip()
+    # --- Pool A: attribute.description（来自 _infer_kg_classes_via_arxml_structure 阶段） ---
+    meta_attr_desc = (norm_context or {}).get("meta_attr_desc") or {}
+    for kg_tag, descs in meta_attr_desc.items():
+        for d in descs:
+            xml_tag = d.get("xml_tag") or ""
+            desc = (d.get("description") or "").strip()
             if not desc:
                 continue
-            k = (xml_tag, wrap, desc)
-            if k in seen:
+            nid = f"meta:def:{kg_tag}/{xml_tag}"
+            if nid in seen:
                 continue
-            seen.add(k)
+            seen.add(nid)
+            meta_norms.append(CanonicalNorm(
+                norm_id=nid,
+                title=f"{kg_tag}.{xml_tag} definition",
+                severity=None,
+                scope=kg_tag,
+                condition=None,
+                requirement=desc,
+                check_hint=None,
+                raw={
+                    "id_type": "meta_description",
+                    "constraint_type": "definition",
+                    "xml_tag": xml_tag,
+                    "kg_class": kg_tag,
+                },
+            ))
 
-            prefix = f"- {xml_tag}"
-            if wrap:
-                prefix += f" (wrapper: {wrap})"
-            lines.append(f"{prefix}: {desc}")
-
-            if len(lines) >= max_lines:
-                break
-
-        if not lines:
-            return ""
-        return "Attribute descriptions (observed in ARXML):\n" + "\n".join(lines)
-
-    def _make_meta_norm(tag: str, requirement_text: str, raw_extra: Optional[Dict[str, Any]] = None) -> CanonicalNorm:
-        raw = {
-            "cid": f"meta_def_{tag}",
-            "constraint_type": "definition",
-            "id_type": "meta_description",
-            "is_active": True,
-            "expression": requirement_text,
-            "value": None,
-            "scope_path": ["Meta-model"],
-            "targets": None,
-            "references": None,
-            "section_iri": None,
-            "applies_to_class": tag,
-            "constrains": None,
-        }
-        if raw_extra:
-            raw.update(raw_extra)
-        return CanonicalNorm(
-            norm_id=f"meta:def:{tag}",
-            title=f"Definition of {tag}",
-            severity="definition",
-            scope=tag,
-            condition="Meta-model class definition",
-            requirement=requirement_text,
-            check_hint=None,
-            raw=raw,
-        )
-
-    for ct in ordered:
-        if len(picked_meta) >= meta_budget:
-            break
-
-        class_desc = ""
-        attrs_desc_text = ""
-
+    # --- Pool B: class.description（直接从 KG 查询） ---
+    for tag in (class_tags or []):
         try:
-            class_def = kg.get_class_definition(ct)
+            cd = kg_connector.get_class_definition(tag)
         except Exception:
-            class_def = None
+            cd = None
+        if not cd:
+            continue
+        cls_desc = (cd.get("class_description") or "").strip()
+        cls_tag = cd.get("class_tag") or tag
+        if not cls_desc:
+            continue
+        nid = f"meta:def:{cls_tag}"
+        if nid in seen:
+            continue
+        seen.add(nid)
+        meta_norms.append(CanonicalNorm(
+            norm_id=nid,
+            title=f"{cls_tag} meta-model definition",
+            severity=None,
+            scope=cls_tag,
+            condition=None,
+            requirement=cls_desc,
+            check_hint=None,
+            raw={
+                "id_type": "meta_description",
+                "constraint_type": "definition",
+                "kg_class": cls_tag,
+            },
+        ))
 
-        if class_def:
-            class_desc = ((class_def.get("class_description") or "").strip())
+    return meta_norms
 
-        # ✅ 拼接：只拼接 main.py 通过“匹配属性”阶段收集到的 attribute.description
-        attrs_desc_text = _format_attr_desc_items(meta_attr_desc.get(ct) or [], max_lines=20).strip()
 
-        parts = []
-        if class_desc:
-            parts.append(class_desc)
-        if attrs_desc_text:
-            parts.append(attrs_desc_text)
+def select_and_canonicalize_norms(
+        kg_connector,
+        class_tags: List[str],
+        query_plan,  # 保留原有参数
+        query: Optional[str] = None,  # 用户问题
+        config: Optional[dict] = None,  # 配置字典
+        norm_context: Optional[Dict[str, Any]] = None  # ✅ 新增：来自 main.py 的上下文
+) -> List[CanonicalNorm]:
+    """
+    选择并规范化约束
 
-        requirement_text = "\n\n".join(parts).strip()
-        if requirement_text:
-            picked_meta.append(
-                _make_meta_norm(
-                    ct,
-                    requirement_text,
-                    raw_extra={
-                        "meta_attr_desc_count": len(meta_attr_desc.get(ct) or []),
-                    },
+    Args:
+        kg_connector: Neo4j 连接器
+        class_tags: 类标签列表
+        query_plan: 查询计划对象（保留向后兼容）
+        query: 用户问题（hybrid 模式必需）
+        config: 配置字典（包含 retrieval 配置）
+        norm_context: 上下文信息，含 meta_attr_desc / focus_tags 等
+
+    Returns:
+        规范化后的约束列表（已排序）
+    """
+    if not class_tags:
+        return []
+
+    # 读取配置（默认 baseline）
+    retrieval_config = config.get('retrieval', {}) if config else {}
+    strategy = retrieval_config.get('strategy', 'baseline')
+
+    top_k = getattr(query_plan, 'topk_norms', 10)
+
+    # ========== Baseline 模式（原有逻辑） ==========
+    if strategy == 'baseline':
+        # 收集所有 class 的约束
+        all_raw_constraints = []
+        for tag in class_tags:
+            try:
+                constraints = kg_connector.get_constraints_for_class(
+                    tag,  # 单个 tag
+                    include_inherited=True
                 )
+                all_raw_constraints.extend(constraints)
+            except Exception as e:
+                print(f"[Warning] Failed to get constraints for {tag}: {e}")
+                continue
+
+        # 去重（按 norm_id）
+        seen_ids = set()
+        unique_constraints = []
+        for c in all_raw_constraints:
+            if c.norm_id not in seen_ids:
+                seen_ids.add(c.norm_id)
+                unique_constraints.append(c)
+
+        # 规范化
+        norms = [canonicalize(c) for c in unique_constraints]
+
+        # 原有的优先级排序（基于 raw.constraint_type）
+        type_order = {'definition': 0, 'rule': 1, 'cardinality': 2}
+        norms.sort(key=lambda n: type_order.get(
+            (n.raw.get('constraint_type') or '').lower(),
+            99
+        ))
+
+        return norms[:top_k]
+
+    # ========== Hybrid 模式（修复版） ==========
+    elif strategy == 'hybrid':
+        if not query:
+            # 降级到 baseline
+            print("[Warning] Hybrid mode requires 'query', falling back to baseline")
+            return select_and_canonicalize_norms(
+                kg_connector, class_tags, query_plan, query=None, config=None
             )
 
-    # =========================================================
-    # Pool B: real constraints
-    # =========================================================
-    picked_cons: List[KGConstraint] = []
-    used_norm_ids: set[str] = set()
+        # ---- 预计算：查询类集合（用于类相关性评分） ----
+        focus_tags = (norm_context or {}).get("focus_tags") or []
+        all_relevant_tags = set(class_tags) | set(focus_tags)
+        class_tags_upper = {t.upper() for t in all_relevant_tags if t}
 
-    # B-1) Coverage-first: 每个类尝试拿 1 条 definition 约束
-    for ct in ordered:
-        if len(picked_cons) >= constr_budget:
-            break
-
-        ct_upper = ct.upper()
-        try:
-            cons_for_class = kg.get_constraints_for_class(ct, include_inherited=True)
-        except Exception:
-            cons_for_class = []
-
-        defs_direct = [c for c in cons_for_class
-                       if (c.constraint_type or "").strip().lower() == "definition"
-                       and c.norm_id not in used_norm_ids
-                       and ((c.applies_to_class or "").strip().upper() in ("", ct_upper))]
-
-        defs_any = [c for c in cons_for_class
-                    if (c.constraint_type or "").strip().lower() == "definition"
-                    and c.norm_id not in used_norm_ids] if not defs_direct else []
-
-        defs = defs_direct or defs_any
-
-        # --- DEBUG（上线后可删） ---
-        print(f"   [DEBUG-B1] class={ct} "
-              f"raw={len(cons_for_class)} "
-              f"defs_direct={len(defs_direct)} "
-              f"defs_any={len(defs_any)} "
-              f"picked={'YES' if defs else 'NO'}")
-
-        if defs:
-            best_def = max(defs, key=lambda c: _score_constraint(c, plan, context=context))
-            picked_cons.append(best_def)
-            used_norm_ids.add(best_def.norm_id)
-
-    # B-2) Fill: 全局排序填满剩余预算
-    remain = constr_budget - len(picked_cons)
-    if remain > 0:
-        fill_context = dict(context) if context else {}
-        fill_context.setdefault("class_tags", list(ordered))
-        fill_context.setdefault("focus_tags", list(focus_set))
-
-        more = select_constraints_for_question(
-            kg,
+        # 1. 结构化检索（带距离 + 完整字段）
+        max_hops = retrieval_config.get('max_inheritance_hops', 3)
+        constraints_with_dist = kg_connector.get_constraints_with_distance(
             class_tags=class_tags,
-            plan=plan,
-            topk=remain,
-            exclude_norm_ids=used_norm_ids,
-            context=fill_context,
+            max_hops=max_hops
         )
-        for c in more:
-            if c and c.norm_id and c.norm_id not in used_norm_ids:
-                picked_cons.append(c)
-                used_norm_ids.add(c.norm_id)
 
-    # --- DEBUG（上线后可删） ---
-    print(f"   [DEBUG-Pool] meta={len(picked_meta)} constraints={len(picked_cons)} "
-          f"(budget: meta={meta_budget} constr={constr_budget})")
+        if not constraints_with_dist:
+            print("[Warning] Hybrid: no constraints from KG, returning meta:def only")
+            meta_norms = _build_meta_def_norms(norm_context, kg_connector, class_tags)
+            return meta_norms[:top_k]
 
-    # =========================================================
-    # 合并 + 排序
-    # =========================================================
-    constraint_norms = [canonicalize(c) for c in picked_cons]
+        # 2. 初始化 Embedder
+        vector_config = retrieval_config.get('vector', {})
+        cache_enabled = vector_config.get('cache_enabled', True)
+        cache_dir = vector_config.get('cache_dir', 'data/embeddings') if cache_enabled else None
 
-    def _sort_key(norm: CanonicalNorm):
-        raw = norm.raw or {}
-        id_type = (raw.get("id_type") or "other").lower()
-        ctype = (raw.get("constraint_type") or "other").lower()
-        active = raw.get("is_active")
-        is_meta = 1 if id_type == "meta_description" else 0
-        if profile == "compliance_check":
-            def_rank = 1 if ctype == "definition" else 0
-        else:
-            def_rank = 0 if ctype == "definition" else 1
-        active_rank = 0 if active is True else 1
-        return (is_meta, def_rank, active_rank, norm.title or "")
+        import os
 
-    constraint_norms.sort(key=_sort_key)
-    picked_meta.sort(key=_sort_key)
+        def _pick(*vals):
+            for v in vals:
+                if v is None:
+                    continue
+                if isinstance(v, str) and not v.strip():
+                    continue
+                return v
+            return None
 
-    return constraint_norms + picked_meta
+        api_key = _pick(
+            os.getenv("EMBEDDING_API_KEY"),
+            vector_config.get("api_key"),
+            vector_config.get("key"),
+            os.getenv("LLM_API_KEY"),
+            (config or {}).get("llm", {}).get("api_key"),
+        )
+
+        base_url = _pick(
+            os.getenv("EMBEDDING_BASE_URL"),
+            vector_config.get("base_url"),
+            vector_config.get("url2"),
+            vector_config.get("url"),
+            (config or {}).get("llm", {}).get("base_url"),
+        )
+
+        try:
+            embedder = OpenAIEmbedder(
+                api_key=api_key or "",
+                model=vector_config.get('model', 'text-embedding-3-small'),
+                base_url=base_url,
+                cache_dir=cache_dir
+            )
+        except Exception as e:
+            print(f"[Error] Failed to initialize embedder: {e}, falling back to baseline")
+            return select_and_canonicalize_norms(
+                kg_connector, class_tags, query_plan, query=None, config=None
+            )
+
+        # 3. 向量化
+        query_embedding = embedder.embed(query)
+
+        # 构建约束文本（expression + description）
+        constraint_texts = [
+            f"{c.get('expression') or ''} {c.get('description') or ''}"
+            for c, dist in constraints_with_dist
+        ]
+        constraint_embeddings = embedder.embed_batch(constraint_texts)
+
+        # 4. 计算相似度
+        similarities = [
+            cosine_similarity_manual(query_embedding, c_emb)
+            for c_emb in constraint_embeddings
+        ]
+
+        # 5. 混合评分（四维：向量 + 距离 + 类型 + 类相关性）
+        weights = retrieval_config.get('weights', {
+            'vector_sim': 0.4,
+            'structure_dist': 0.4,
+            'type_bonus': 0.2
+        })
+        type_priorities = retrieval_config.get('type_priorities', {
+            'Definition': 1.0,
+            'Rule': 0.8,
+            'default': 0.3
+        })
+        distance_penalty = retrieval_config.get('distance_penalty_per_hop', 0.25)
+
+        scored_constraints = []
+        for (constraint_dict, dist), sim in zip(constraints_with_dist, similarities):
+            # 距离分数（线性惩罚）
+            dist_score = max(0.0, 1.0 - dist * distance_penalty)
+
+            # 类型加成
+            ctype = constraint_dict.get('constraint_type', '')
+            type_priority = type_priorities.get(ctype, type_priorities.get('default', 0.3))
+
+            # 超级加成：自身的 Definition
+            if dist == 0 and ctype == 'Definition':
+                type_priority *= 1.5
+
+            # 三维基础分
+            final_score = (
+                    weights['vector_sim'] * sim +
+                    weights['structure_dist'] * dist_score +
+                    weights['type_bonus'] * type_priority
+            )
+
+            # ✅ 第四维：类相关性加减分
+            relevance_bonus = _hybrid_class_relevance_score(constraint_dict, class_tags_upper)
+            final_score += relevance_bonus
+
+            scored_constraints.append((constraint_dict, dist, sim, final_score, relevance_bonus))
+
+        # 6. 排序并截断
+        scored_constraints.sort(key=lambda x: x[3], reverse=True)  # 按 final_score 降序
+
+        # ✅ 为 meta:def 预留名额：约束占 top_k - meta_slots，meta:def 占 meta_slots
+        meta_norms = _build_meta_def_norms(norm_context, kg_connector, class_tags)
+        meta_slots = min(len(meta_norms), max(2, top_k // 3))  # 至少 2 个，至多 1/3
+        constraint_slots = top_k - meta_slots
+
+        top_constraints = scored_constraints[:max(1, constraint_slots)]
+
+        # 7. 规范化（使用 Cypher 返回的完整字段）
+        from autovis.kg.neo4j_connector import KGConstraint
+
+        norms = []
+        for constraint_dict, dist, sim, score, rel_bonus in top_constraints:
+            # ✅ 使用 Cypher 返回的完整字段构造 KGConstraint
+            kg_constraint = KGConstraint(
+                norm_id=constraint_dict.get('id'),
+                cid=constraint_dict.get('cid'),
+                title=constraint_dict.get('expression', '')[:50],
+                constraint_type=constraint_dict.get('constraint_type'),
+                id_type=constraint_dict.get('id_type'),
+                is_active=True,
+                expression=constraint_dict.get('expression'),
+                value=constraint_dict.get('value'),
+                scope_path=constraint_dict.get('scope'),
+                targets=constraint_dict.get('targets_json'),
+                references=constraint_dict.get('references'),
+                section_iri=None,
+                applies_to_class=constraint_dict.get('applies_to_class'),
+                constrains=None,
+                hop_distance=dist
+            )
+
+            norm = canonicalize(kg_constraint)
+
+            # 附加调试信息
+            norm.metadata = {
+                'distance': dist,
+                'vector_similarity': round(sim, 3),
+                'final_score': round(score, 3),
+                'relevance_bonus': round(rel_bonus, 3),
+                'applies_to_class': constraint_dict.get('applies_to_class'),
+            }
+            norms.append(norm)
+
+        # 8. ✅ 注入 meta:def norms（放在约束之后）
+        norms.extend(meta_norms[:meta_slots])
+
+        # 9. Debug dump
+        if config.get('run', {}).get('dump_prompts', False):
+            debug_info = {
+                'strategy': 'hybrid',
+                'query': query,
+                'focus_tags': class_tags,
+                'candidates_count': len(constraints_with_dist),
+                'top_k': top_k,
+                'constraint_slots': constraint_slots,
+                'meta_slots_used': min(meta_slots, len(meta_norms)),
+                'scoring_details': [
+                    {
+                        'rank': i + 1,
+                        'constraint_id': c['id'],
+                        'constraint_type': c.get('constraint_type'),
+                        'applies_to_class': c.get('applies_to_class'),
+                        'expression': (c.get('expression') or '')[:100],
+                        'distance': dist,
+                        'vector_similarity': round(sim, 4),
+                        'relevance_bonus': round(rel_bonus, 4),
+                        'final_score': round(score, 4),
+                    }
+                    for i, (c, dist, sim, score, rel_bonus) in enumerate(top_constraints)
+                ],
+                'meta_def_norms': [
+                    {'norm_id': m.norm_id, 'scope': m.scope, 'requirement': (m.requirement or '')[:100]}
+                    for m in meta_norms[:meta_slots]
+                ],
+            }
+
+            output_dir = config.get('paths', {}).get('output_json_dir', 'data/output_json')
+            debug_file = Path(output_dir) / 'prompts' / 'norm_retrieval_debug.json'
+            debug_file.parent.mkdir(parents=True, exist_ok=True)
+
+            import json
+            with open(debug_file, 'w', encoding='utf-8') as f:
+                json.dump(debug_info, f, indent=2, ensure_ascii=False)
+
+            print(f"[Debug] Norm retrieval details saved to {debug_file}")
+
+        return norms
+
+    else:
+        raise ValueError(f"Unknown retrieval strategy: {strategy}")
