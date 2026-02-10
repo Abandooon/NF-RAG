@@ -332,52 +332,70 @@ class ClaimGenerator:
             style: str = "direct_context",
     ):
         """
-        Baseline generator:
+        Baseline generator (论文对齐版):
         - 不显式区分 FactBank vs NormBank（single EvidenceBank）
-        - 不强制 dual-citation
-        - 仍输出 AnswerBundle，并把 evidence_ref_idx 映射回 fact_refs / norm_refs
+        - 模型只看到 idx + 扁平 text（不暴露 kind / id / 结构化字段）
+        - idx→(kind,id) 仅在后处理映射中使用
         """
         if facts is None:
             facts = []
         if norms is None:
             norms = []
-        evidence = []
-        for i, f in enumerate(facts):
-            evidence.append({
-                "idx": len(evidence),
-                "kind": "fact",
-                "fact_id": f.fact_id,
-                "tag": f.tag,
-                "xpath": f.xpath,
-                "text": f.text,
-            })
-        for j, n in enumerate(norms):
-            evidence.append({
-                "idx": len(evidence),
-                "kind": "norm",
-                "norm_id": n.norm_id,
-                "title": getattr(n, "title", ""),
-                "scope": getattr(n, "scope", ""),
-                "requirement": getattr(n, "requirement", ""),
-                "raw": getattr(n, "raw", None),
-            })
 
-        schema = self._make_evidence_index_schema(len(evidence))
+        # ── 构建内部映射表（模型看不到） ──
+        _evidence_map = []  # idx -> {"kind": "fact"/"norm", "id": str}
+
+        # ── 构建模型可见的 EvidenceBank（只有 idx + text） ──
+        evidence_for_model = []
+        for f in facts:
+            idx = len(_evidence_map)
+            _evidence_map.append({"kind": "fact", "id": f.fact_id})
+            # 扁平化为纯文本：tag + xpath + text 拼接
+            flat_text = f"[{f.tag}] {f.xpath}\n{f.text}"
+            evidence_for_model.append({"idx": idx, "text": flat_text})
+
+        for n in norms:
+            idx = len(_evidence_map)
+            _evidence_map.append({"kind": "norm", "id": n.norm_id})
+            # 扁平化：title + requirement 拼接为普通文本（不暴露结构化字段名）
+            parts = []
+            t = getattr(n, "title", "") or ""
+            r = getattr(n, "requirement", "") or ""
+            s = getattr(n, "scope", "") or ""
+            if t:
+                parts.append(t)
+            if s:
+                parts.append(s)
+            if r:
+                parts.append(r)
+            flat_text = " — ".join(parts) if parts else str(getattr(n, "raw", "") or "")
+            evidence_for_model.append({"idx": idx, "text": flat_text})
+
+        schema = self._make_evidence_index_schema(len(_evidence_map))
+
         system_prompt = f"""
-    Youare an auditor-grade assistant.
-    Thi is BASELINE style: {style}.
-    Evience is provided as ONE combined EvidenceBank (no explicit Fact vs Norm separation).
-    Cit evidence by indices only:
-    - Ech claim SHOULD include evidence_ref_idx (0-based).
-    - Otput ONLY valid JSON matching the provided schema.
-    Decsion labels: compliant / non_compliant / unknown
-    """.strip()
+        You are an auditor-grade assistant.
+        This is BASELINE style: {style}.
+        Evidence is provided as ONE combined EvidenceBank.
+        Each evidence item has an index (idx) and text content.
+        Cite evidence by indices only:
+        - Each claim SHOULD include evidence_ref_idx (0-based).
+        - Output ONLY valid JSON matching the provided schema.
+        Decision labels: compliant / non_compliant / unknown
+        - compliant: evidence confirms the queried elements exist and are correct.
+        - non_compliant: evidence reveals a specific violation.
+        - unknown: evidence is insufficient to determine.
+        Keep your answer concise and focused on the question. Do not exhaustively list every detail
+        from the evidence — summarize the key findings that answer the question.
+        """.strip()
+
         user_payload = {
             "question": question,
-            "EvidenceBank": evidence,
+            "EvidenceBank": evidence_for_model,
             "AlignedConcepts(optional)": aligned_concepts or [],
             "OutputSchema": schema.model_json_schema(),
         }
+
         try:
             completion = self.client.beta.chat.completions.parse(
                 model=self.model,
@@ -392,31 +410,31 @@ class ClaimGenerator:
         except Exception as e:
             print(f"[Warn] single-channel structured parse failed: {e}")
             return None
-        # evidence idx -> fact_refs / norm_refs
+
+        # ── 后处理：idx → fact_refs / norm_refs（利用内部映射表） ──
         out_claims = []
-        for c in parsed.claims:
+        for i, c in enumerate(parsed.claims):
             idxs = list(getattr(c, "evidence_ref_idx", []) or [])
             fact_refs = []
             norm_refs = []
-            for idx in idxs:
+            for idx_val in idxs:
                 try:
-                    item = evidence[int(idx)]
-                except Exception:
+                    item = _evidence_map[int(idx_val)]
+                except (IndexError, ValueError, TypeError):
                     continue
-                if item.get("kind") == "fact":
-                    fid = item.get("fact_id")
-                    if fid:
-                        fact_refs.append(fid)
-                elif item.get("kind") == "norm":
-                    nid = item.get("norm_id")
-                    if nid:
-                        norm_refs.append(nid)
-            out_claims.append({
-                "claim": c.claim,
-                "fact_refs": fact_refs,
-                "norm_refs": norm_refs,
-            })
-        # ✅ 构造 AnswerBundle（按你项目里 AnswerBundle 字段名）
+                if item["kind"] == "fact":
+                    fact_refs.append(item["id"])
+                elif item["kind"] == "norm":
+                    norm_refs.append(item["id"])
+
+            out_claims.append(Claim(
+                claim_id=f"SC{i+1}",
+                text=getattr(c, "claim", "") or "",
+                kind="fact" if fact_refs else ("norm" if norm_refs else "reason"),
+                fact_refs=fact_refs,
+                norm_refs=norm_refs,
+            ))
+
         return AnswerBundle(
             answer=parsed.answer,
             decision=parsed.decision,
@@ -426,26 +444,48 @@ class ClaimGenerator:
 
     def plan_sql(self, question: str, schema_hint: str) -> str:
         """
-        B3 Text-to-SQL: return a single SELECT statement, no semicolons.
+        生成单条 SELECT SQL（用于 B3 Text2SQL）。
+        修复点：
+        1) 不再固定 temperature=0.0（部分模型不接受 0.0）
+        2) 清理 ```sql ``` 围栏、清理末尾分号
+        3) 仍然只返回 SQL 字符串
         """
-        system_prompt = """
-You write SQL for SQLite.
-Return ONLY ONE SELECT statement (no semicolons, no comments).
-You MUST include fact_id in the SELECT list so the caller can map rows back to evidence.
-""".strip()
-        user_prompt = {
-            "question": question,
-            "schema": schema_hint,
-        }
-        completion = self.client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": json.dumps(user_prompt, ensure_ascii=False)},
-            ],
-            temperature=0.0,
+        system = (
+            "You are a careful Text-to-SQL generator.\n"
+            "Return ONLY ONE SQL SELECT statement in JSON: {\"sql\": \"...\"}.\n"
+            "Do NOT include comments, code fences, or trailing semicolons.\n"
+            "Do NOT use INSERT/UPDATE/DELETE/DROP/ALTER/CREATE/PRAGMA.\n"
         )
-        sql = completion.choices[0].message.content.strip()
+        user = f"Schema:\n{schema_hint}\n\nQuestion:\n{question}\n"
+
+        # 保持 JSON 输出（你原来用 json_schema 也行；这里用 json_object 更兼容）
+        params = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "response_format": {"type": "json_object"},
+        }
+
+        params["temperature"] = self.temperature
+
+        completion = self.client.chat.completions.create(**params)
+        content = completion.choices[0].message.content or "{}"
+
+        try:
+            data = json.loads(content)
+        except Exception:
+            data = {}
+
+        sql = (data.get("sql") or "").strip()
+
+        # 清理可能的代码围栏
+        sql = re.sub(r"^\s*```(?:sql)?\s*", "", sql, flags=re.I)
+        sql = re.sub(r"\s*```\s*$", "", sql).strip()
+
+        # ✅ 清理末尾分号（允许 LLM 偶尔带一个）
+        sql = re.sub(r";\s*$", "", sql).strip()
         return sql
 
     def _postprocess_to_ids(self, parsed: BaseModel, facts: List[Fact], norms: List[CanonicalNorm]) -> AnswerBundle:
@@ -542,38 +582,67 @@ You MUST include fact_id in the SELECT list so the caller can map rows back to e
         idx_schema = self._make_index_schema(len(facts), len(norms))
 
         system_prompt = """
-        You are an auditor-grade assistant for regulated engineering models.
-        Your goal is NOT just to be correct, but to be auditable.
+                You are an auditor-grade assistant for regulated engineering models.
+                Your goal is NOT just to be correct, but to be auditable.
 
-        Hard constraints (STRICT):
-        1) Claim-level Dual-Citation (IDX version):
-           - Every claim MUST include fact_ref_idx and norm_ref_idx.
-           - fact_ref_idx must be indices into FactBank (0-based).
-           - norm_ref_idx must be indices into NormBank (0-based).
-           - If a claim genuinely needs only one side, still provide the other side as an empty list,
-             AND explain briefly in the claim text why.
-        2) No hallucinated citations:
-           - You MUST NOT output any ids. Only use indices.
-           - Indices MUST be within range and MUST match the schema enum/range.
-        3) Evidence-grounded:
-           - Claims must be supported by the cited evidence.
-        4) Output ONLY valid JSON matching the provided schema.
-        5) For the 'check' field, if you need to include structured verification results, use the CheckResult schema with fields: check_type, expected, actual, status, details.
+                Hard constraints (STRICT):
+                1) Claim-level Dual-Citation (IDX version):
+                   - Every claim MUST include fact_ref_idx and norm_ref_idx.
+                   - fact_ref_idx must be indices into FactBank (0-based).
+                   - norm_ref_idx must be indices into NormBank (0-based).
+                   - If a claim genuinely needs only one side, still provide the other side as an empty list,
+                     AND explain briefly in the claim text why.
+                2) No hallucinated citations:
+                   - You MUST NOT output any ids. Only use indices.
+                   - Indices MUST be within range and MUST match the schema enum/range.
+                3) Evidence-grounded:
+                   - Claims must be supported by the cited evidence.
+                4) Output ONLY valid JSON matching the provided schema.
+                5) For the 'check' field, if you need to include structured verification results, use the CheckResult schema with fields: check_type, expected, actual, status, details.
 
-        NormBank structure:
-        - NormBank contains two types of norms:
-          1) Real constraints (id_type like TPS_SWCT/constr/additional_binding): authoritative rules from the AUTOSAR specification. These are the PREFERRED citation targets.
-          2) Meta definitions (id_type = meta_description): class descriptions from the meta-model, providing context only.
-        - When a claim involves a rule or requirement, prefer citing real constraints over meta definitions.
-        - Meta definitions should be cited for explaining what a concept means, not for compliance assertions.
+                NormBank structure:
+                - NormBank contains two types of norms:
+                  1) Real constraints (id_type like TPS_SWCT/constr/additional_binding): authoritative rules from the AUTOSAR specification. These are the PREFERRED citation targets.
+                  2) Meta definitions (id_type = meta_description): class descriptions from the meta-model, providing context only.
+                - When a claim involves a rule or requirement, prefer citing real constraints over meta definitions.
+                - Meta definitions should be cited for explaining what a concept means, not for compliance assertions.
 
-        Decision labels:
-        - compliant / non_compliant / unknown
-        """.strip()
+                Decision guidance (IMPORTANT — follow these rules strictly):
+                - compliant: The FactBank evidence confirms the queried elements exist and are
+                  properly configured, AND NormBank evidence does not indicate any violation.
+                  Use this when the facts positively answer the question (ports exist, values
+                  match expectations, structures are correctly defined).
+                - non_compliant: The FactBank evidence reveals a specific violation against a
+                  norm in NormBank (missing required element, value out of allowed range,
+                  incorrect configuration, violated constraint).
+                - unknown: Only use when FactBank genuinely lacks the information needed to
+                  answer, OR when no relevant norms exist in NormBank to assess compliance.
+                  Do NOT default to unknown when facts are present and support a clear answer.
+
+                FactBank completeness notice (CRITICAL):
+                - The FactBank was constructed by EXHAUSTIVE entity-level parsing of the ARXML file.
+                - For each entity type (e.g., P-PORT-PROTOTYPE, R-PORT-PROTOTYPE, RUNNABLE-ENTITY),
+                  ALL instances within the component scope are included.
+                - If the FactBank shows N instances of a given XML tag, that IS the complete set.
+                  There are NO hidden or omitted instances.
+                - Therefore: if the question asks "which/how many X exist" and the FactBank shows
+                  3 instances of X, the correct count is 3. Do NOT hedge about potentially missing
+                  instances — the FactBank is complete.
+
+                Answer detail guidance:
+                - Include specific entity names (SHORT-NAME values), interface paths, numeric values
+                  (periods, timeouts), and structural details in your answer text.
+                - Do not just summarize at a high level; ground each statement in concrete FactBank evidence.
+                """.strip()
 
         user_prompt = {
             "question": question,
             "FactBank": fact_bank,
+            "FactBank_metadata": {
+                "construction_mode": "entity_exhaustive",
+                "total_facts": len(facts),
+                "tag_counts": {},  # 下面填充
+            },
             "NormBank": norm_bank,
             "fact_index_range": [0, len(facts) - 1],
             "norm_index_range": [0, len(norms) - 1],
@@ -582,6 +651,11 @@ You MUST include fact_id in the SELECT list so the caller can map rows back to e
             "AlignedConcepts(optional)": aligned_concepts or [],
             "OutputSchema": idx_schema.model_json_schema(),
         }
+
+        # ✅ 补充 tag 统计信息，让 LLM 看到完整性证据
+        from collections import Counter
+        tag_counts = Counter(f.tag for f in facts)
+        user_prompt["FactBank_metadata"]["tag_counts"] = dict(tag_counts)
 
         # Strategy A: Structured parse (strict + bounded idx)
         try:

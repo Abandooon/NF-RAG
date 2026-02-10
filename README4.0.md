@@ -163,7 +163,14 @@ type_priority = TYPE_MAP[constraint_type]
 # Cardinality: 0.7 (数量约束)
 
 # 最终评分
-final_score = 0.4×vector_sim + 0.4×dist_score + 0.2×type_priority
+final_score = w_sim·vector_sim + w_dist·dist_score + w_type·type_priority + relevance_bonus
+其中：
+
+dist_score = max(0, 1 - dist·distance_penalty)（距离越近得分越高）
+
+type_priority 来自类型优先级（Definition/Rule/…）
+
+relevance_bonus 为“类相关性奖励”（当 norm 的 scope/class 与检索焦点更匹配时加分）；此外对 dist==0 且 Definition 还有额外 boost。
 ```
 
 ---
@@ -183,6 +190,14 @@ pip install openai neo4j pydantic pyyaml
 # 3. 设置环境变量（推荐）
 export LLM_API_KEY="your-api-key"
 export NEO4J_PASSWORD="your-password"
+
+注：Embedding 配置优先从 config.yaml 的 retrieval.vector 读取（key/url/model）；也支持环境变量：
+
+EMBEDDING_API_KEY（或配置里的 retrieval.vector.key）
+
+EMBEDDING_BASE_URL（或配置里的 retrieval.vector.url）
+LLM_API_KEY 用于生成模型调用（与 embedding key 可不同）。
+模型可用text-embedding-3-large。
 ```
 
 ### 第一次运行
@@ -200,11 +215,12 @@ cat data/output_json/prompts/*_stage2_explain_structured.json
 
 ### 运行实验套件
 
-```bash
-python -m autovis.experiments.runner \
-  --dataset datasets/example_suite.jsonl \
-  --out_dir runs
-```
+推荐两种运行方式：
+
+PyCharm 一键运行：直接右键运行 runner.py（不带参数）。会进入 PyCharm Direct Mode，默认使用 datasets/minimal_test.jsonl，输出到 runs/。
+
+命令行运行：
+python runner.py --dataset datasets/minimal_test.jsonl --out_dir runs --support_mode llm_judge
 
 ---
 
@@ -565,6 +581,10 @@ python -m autovis.experiments.runner \
 | **M3** | Support / Total_Citations | 引用支持性精度 |
 | **M4** | 综合评分 | 扰动敏感度（防刷分） |
 
+M4 PSF（Perturbation-based Semantic Faithfulness）：在对 Definition/Constraint 做语义扰动后，系统需要同时满足：
+(i) 结论变化方向与扰动方向一致；
+(ii) norm 引用应“跟随”被编辑的规范（引用到新的/对应的 norm）；
+(iii) fact 引用应尽量稳定，除非逻辑上必须变化。
 ### 数据集格式
 
 ```jsonl

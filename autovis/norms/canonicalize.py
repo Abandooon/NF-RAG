@@ -105,6 +105,13 @@ class OpenAIEmbedder:
             if cached is not None:
                 return cached
 
+        # 根据模型推断维度（用于失败降级时返回零向量，避免 1536/3072 混维）
+        m = (self.model or "").lower()
+        if "embedding-3" in m and "large" in m:
+            dim = 3072
+        else:
+            dim = 1536  # small / ada-002 等
+
         # 调用 API
         try:
             response = self.client.embeddings.create(
@@ -121,12 +128,19 @@ class OpenAIEmbedder:
         except Exception as e:
             # API 调用失败，返回零向量（降级处理）
             print(f"[Warning] Embedding API failed: {e}")
-            return [0.0] * 1536  # text-embedding-3-small 维度
+            return [0.0] * dim
 
     def embed_batch(self, texts: List[str]) -> List[List[float]]:
         """
         批量获取 embedding（支持缓存）
         """
+        # 根据模型推断维度（用于失败降级）
+        m = (self.model or "").lower()
+        if "embedding-3" in m and "large" in m:
+            dim = 3072
+        else:
+            dim = 1536
+
         embeddings = []
         uncached_texts = []
         uncached_indices = []
@@ -151,21 +165,19 @@ class OpenAIEmbedder:
                     input=uncached_texts,
                     model=self.model
                 )
+                batch_embs = [d.embedding for d in response.data]
 
-                for i, data in enumerate(response.data):
-                    emb = data.embedding
-                    idx = uncached_indices[i]
+                # 写回 embeddings + 缓存
+                for idx, emb, text in zip(uncached_indices, batch_embs, uncached_texts):
                     embeddings[idx] = emb
-
-                    # 写入缓存
                     if self.cache:
-                        self.cache.set(uncached_texts[i], emb)
+                        self.cache.set(text, emb)
 
             except Exception as e:
                 print(f"[Warning] Batch embedding failed: {e}")
-                # 失败则填充零向量
+                # 失败则填充零向量（维度跟随模型）
                 for idx in uncached_indices:
-                    embeddings[idx] = [0.0] * 1536
+                    embeddings[idx] = [0.0] * dim
 
         return embeddings
 

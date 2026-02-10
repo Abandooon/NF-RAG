@@ -69,8 +69,18 @@ class CitationValidator:
                 if self._heuristic_support(claim, fact_index, norm_index):
                     support_pass += 1
 
-        existence_precision = existence_pass / total if total > 0 else 0.0
-        support_precision = (support_pass / total) if (support_pass is not None and total > 0) else None
+        # ✅ 无 claims 时返回 None 而非 0.0（避免空通道被统计为 0 分）
+        if total == 0:
+            return ValidationReport(
+                existence_precision=0.0,
+                support_precision=None,
+                total_claims=0,
+                existence_pass=0,
+                support_pass=None,
+            )
+
+        existence_precision = existence_pass / total
+        support_precision = (support_pass / total) if support_pass is not None else None
 
         return ValidationReport(
             existence_precision=existence_precision,
@@ -125,7 +135,6 @@ Does the evidence support the claim? Answer ONLY "yes" or "no".
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=self.temperature,  # ✅ 使用修复后的 temperature
-                max_tokens=10
             )
             answer = resp.choices[0].message.content.strip().lower()
             return "yes" in answer

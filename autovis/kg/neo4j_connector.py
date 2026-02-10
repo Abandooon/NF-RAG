@@ -465,6 +465,56 @@ class MetaModelConnector:
             ))
         return out
 
+    def get_all_constraints(self, limit: int = 5000) -> List[KGConstraint]:
+        """
+        Baseline/B2 用：拉取全量 Constraint（不做 class scope 过滤）。
+        注意：limit 仅用于避免一次性拉太大，可在 config.yaml 里配 run.b2_norm_pool_limit。
+        """
+        q = """
+        MATCH (con:Constraint)
+        OPTIONAL MATCH (con)-[:APPLIES_TO_CLASS]->(ap_cls:Class)
+        OPTIONAL MATCH (con)-[:CONSTRAINS]->(tgt)
+        WITH con, ap_cls, collect(DISTINCT coalesce(tgt.id, elementId(tgt))) AS tgts
+        RETURN
+            coalesce(con.id, elementId(con)) AS norm_id,
+            con.cid AS cid,
+            con.title AS title,
+            con.constraint_type AS constraint_type,
+            con.id_type AS id_type,
+            con.is_active AS is_active,
+            con.expression AS expression,
+            con.value AS value,
+            con.scope_path AS scope_path,
+            con.targets_json AS targets,
+            con.references AS references,
+            NULL AS section_iri,
+            ap_cls.xml_tag AS applies_to_class,
+            head(tgts) AS constrains
+        LIMIT $limit
+        """
+        with self._session() as session:
+            rows = session.run(q, limit=int(limit)).data()
+        out: List[KGConstraint] = []
+        for r in rows:
+            out.append(KGConstraint(
+                norm_id=r.get("norm_id"),
+                cid=r.get("cid"),
+                title=r.get("title"),
+                constraint_type=r.get("constraint_type"),
+                id_type=r.get("id_type"),
+                is_active=r.get("is_active"),
+                expression=r.get("expression"),
+                value=r.get("value"),
+                scope_path=r.get("scope_path"),
+                targets=r.get("targets"),
+                references=r.get("references"),
+                section_iri=r.get("section_iri"),
+                applies_to_class=r.get("applies_to_class"),
+                constrains=r.get("constrains"),
+                hop_distance=0,
+            ))
+        return out
+
     def get_constraint_by_id(self, norm_id: str) -> Optional[KGConstraint]:
         """
         单条约束查询：不使用 IN_SECTION；targets 兼容 targets_json。
