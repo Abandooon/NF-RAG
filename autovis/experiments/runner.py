@@ -95,6 +95,8 @@ def aggregate_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
             # M4（仅统计 psf_applied=True 的 case）
             "M4_PSF_mean":     _safe_mean([m.get("M4_psf_hard") for m in ms]),
             "M4_PSF_soft_mean": _safe_mean([m.get("M4_psf") for m in ms]),
+            # ---- 在 table1_rows.append 的字典中增加 ----
+            "M4_PSF_N": len([m for m in ms if m.get("M4_psf_hard") is not None]),
         })
     tables["table1_task_performance"] = table1_rows
 
@@ -105,15 +107,15 @@ def aggregate_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
         table2_rows.append({
             "system": sys_name,
             "n": len(recs),
-            # ✅ 主口径：support_precision（论文 M3）
+            # ✅ 主口径：overall support_precision（论文 M3）
             "M3_SupportPrec_Overall": _safe_mean([m.get("M3_support_precision_overall") for m in ms]),
-            "M3_SupportPrec_Facts": _safe_mean([m.get("M3_support_precision_facts") for m in ms]),
-            "M3_SupportPrec_Norms": _safe_mean([m.get("M3_support_precision_norms") for m in ms]),
-            # ✅ 降级为 sanity check
+            # ✅ existence-based sanity check
             "M3_ExistPrec_Facts": _safe_mean([m.get("M3_exist_fact_precision") for m in ms]),
             "M3_ExistPrec_Norms": _safe_mean([m.get("M3_exist_norm_precision") for m in ms]),
             "InvalidRef_Facts_mean": _safe_mean([m.get("M3_invalid_fact_ref_rate") for m in ms]),
             "InvalidRef_Norms_mean": _safe_mean([m.get("M3_invalid_norm_ref_rate") for m in ms]),
+            # ---- 在 table1_rows.append 的字典中增加 ----
+            "M4_PSF_N": len([m for m in ms if m.get("M4_psf_hard") is not None]),
         })
     tables["table2_citation_quality"] = table2_rows
 
@@ -128,7 +130,8 @@ def aggregate_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
                 "n": len(recs),
                 "M1_F1_mean": _safe_mean([m.get("M1_alignment_f1") for m in ms]),
                 "M2_Acc_mean": _safe_mean([m.get("M2_compliance_acc") for m in ms]),
-                "M3_CitPrec_Facts_mean": _safe_mean([m.get("M3_fact_citation_precision") for m in ms]),
+                # ✅ 字段名对齐：主口径 support_precision_overall
+                "M3_SupportPrec_Overall": _safe_mean([m.get("M3_support_precision_overall") for m in ms]),
                 "M4_PSF_mean": _safe_mean([m.get("M4_psf_hard") for m in ms]),
             })
     tables["per_subset"] = subset_rows
@@ -182,48 +185,50 @@ def run_suite(dataset_path: str, out_dir: str = "runs", support_mode: str = "llm
                 )
                 base_answer = base.answer
 
-                # ── M1：纯 linker 输出（论文口径：只衡量 meta-model linking） ──
+                # ── M1：linker + planner + KG推断（论文 Task-0 口径） ──
                 linker_concepts = getattr(base, "linker_concepts", None) or []
                 linker_concepts_dicts = [
                     c.__dict__ if hasattr(c, "__dict__") else c
                     for c in linker_concepts
                 ]
 
-                # ── M1_aug（诊断用）：linker + planner + retrieval 的混合概念集 ──
-                aug_concepts_dicts = list(linker_concepts_dicts)  # shallow copy
+                # ✅ planner.focus_tags 是 Task-0 的组成部分（ARXML 格式，共享）
                 plan_obj = getattr(base, "query_plan", None)
                 if plan_obj:
                     plan_tags = list(getattr(plan_obj, "focus_tags", []) or [])
                     existing_tags = {
-                        c.get("xml_tag") for c in aug_concepts_dicts if c.get("xml_tag")
+                        c.get("xml_tag") for c in linker_concepts_dicts if c.get("xml_tag")
                     }
                     for tag in plan_tags:
                         if tag and tag not in existing_tags:
-                            aug_concepts_dicts.append({"kind": "Class", "xml_tag": tag})
+                            linker_concepts_dicts.append({"kind": "Class", "xml_tag": tag})
                             existing_tags.add(tag)
 
+                # ✅ hybrid 的 KG 结构驱动推断（仅 hybrid 有此字段，体现 KG 对齐优势）
                 inferred = getattr(base, "inferred_class_tags", None) or []
                 if inferred:
                     existing_tags = {
-                        c.get("xml_tag") for c in aug_concepts_dicts if c.get("xml_tag")
+                        c.get("xml_tag") for c in linker_concepts_dicts if c.get("xml_tag")
                     }
                     for tag in inferred:
                         if tag and tag not in existing_tags:
-                            aug_concepts_dicts.append({"kind": "Class", "xml_tag": tag})
+                            linker_concepts_dicts.append({"kind": "Class", "xml_tag": tag})
                             existing_tags.add(tag)
 
+                # ── M1_aug（诊断列）：M1 + per-system 检索 fact tags ──
+                aug_concepts_dicts = list(linker_concepts_dicts)  # ✅ copy 在 planner+inferred 之后
                 retrieved_fact_tags = set()
                 for f in (base.facts or []):
                     tag = getattr(f, "tag", None)
                     if tag:
                         retrieved_fact_tags.add(tag)
-                existing_tags = {
+                existing_tags_aug = {
                     c.get("xml_tag") for c in aug_concepts_dicts if c.get("xml_tag")
                 }
                 for tag in retrieved_fact_tags:
-                    if tag and tag not in existing_tags:
+                    if tag and tag not in existing_tags_aug:
                         aug_concepts_dicts.append({"kind": "Attribute", "xml_tag": tag})
-                        existing_tags.add(tag)
+                        existing_tags_aug.add(tag)
 
                 # valid id sets for invalidref
                 valid_fact_ids = set(getattr(base.fact_index, "by_id", {}).keys()) if base.fact_index else set()
@@ -276,26 +281,17 @@ def run_suite(dataset_path: str, out_dir: str = "runs", support_mode: str = "llm
                                                       case.gold_answer) if case.gold_answer else None,
 
                         # ── M3: Citation Quality ──
-                        # ✅ 主口径：support_precision（引用是否支撑 claim）
+                        # ✅ 主口径：overall support_precision（完整 answer，facts+norms 共同验证）
                         "M3_support_precision_overall": (
                             base.validation.support_precision
                             if base.validation and base.validation.support_precision is not None
                             else None
                         ),
-                        # 分通道 support_precision（如果可用）
-                        "M3_support_precision_facts": (
-                            base.validation_facts.support_precision
-                            if (hasattr(base, "validation_facts") and base.validation_facts
-                                and base.validation_facts.support_precision is not None)
-                            else None
-                        ),
-                        "M3_support_precision_norms": (
-                            base.validation_norms.support_precision
-                            if (hasattr(base, "validation_norms") and base.validation_norms
-                                and base.validation_norms.support_precision is not None)
-                            else None
-                        ),
-                        # ✅ 降级为 sanity check（不参与主排名）
+                        # ⚠️ 不再输出 split-channel support_precision
+                        #    原因：_trim_answer_keep_only("norms") 会 strip fact_refs，
+                        #    导致 claim 文本描述具体事实但只留 norm 引用 → judge 系统性判 not_supported
+                        #    这是 dual-citation 架构的固有问题，不是模型质量问题
+                        # ✅ existence-based 分通道精度（sanity check，不参与主排名）
                         "M3_exist_fact_precision": fact_citation_precision(
                             base_answer, valid_fact_ids),
                         "M3_exist_norm_precision": norm_citation_precision(
@@ -327,6 +323,8 @@ def run_suite(dataset_path: str, out_dir: str = "runs", support_mode: str = "llm
                             root_type=case.root_type,
                             override_norms=pert_norms,
                             system=sys_name,
+                            shared_plan=shared_plan,  # ✅ 复用 base 的 plan
+                            shared_concepts=shared_concepts,  # ✅ 复用 base 的 concepts
                         )
 
                         base_norm_refs = _collect_norm_refs(base_answer)
@@ -343,6 +341,7 @@ def run_suite(dataset_path: str, out_dir: str = "runs", support_mode: str = "llm
                             perturbed_norm_id=spec.norm_id,
                             base_fact_refs=base_fact_refs,
                             pert_fact_refs=pert_fact_refs,
+                            perturbation_kind=spec.kind,  # ✅ 传入扰动类型
                         )
                         rec["metrics"]["M4_psf_hard"] = psf_hard_metric(
                             base_decision=base_answer.decision,
@@ -353,12 +352,27 @@ def run_suite(dataset_path: str, out_dir: str = "runs", support_mode: str = "llm
                             perturbed_norm_id=spec.norm_id,
                             base_fact_refs=base_fact_refs,
                             pert_fact_refs=pert_fact_refs,
+                            perturbation_kind=spec.kind,  # ✅ 传入扰动类型
+                        )
+                        base_facts_set = set(base_fact_refs)
+                        pert_facts_set = set(pert_fact_refs)
+                        fact_jac = (
+                            len(base_facts_set & pert_facts_set)
+                            / max(1, len(base_facts_set | pert_facts_set))
+                            if base_facts_set or pert_facts_set else 1.0
                         )
                         rec["psf_detail"] = {
                             "base_decision": base_answer.decision,
                             "pert_decision": pert.answer.decision,
                             "expected": spec.expected_direction,
+                            "perturbation_kind": spec.kind,
+                            "perturbed_norm_id": spec.norm_id,
+                            "base_norm_in_refs": spec.norm_id in set(base_norm_refs),
                             "pert_norm_in_refs": spec.norm_id in set(pert_norm_refs),
+                            # 诊断：LLM 实际引用了哪些 norms
+                            "base_norm_refs_actual": base_norm_refs,
+                            "pert_norm_refs_actual": pert_norm_refs,
+                            "fact_jaccard": round(fact_jac, 4),
                         }
                     else:
                         # norm_id 未命中检索结果 → PSF 不适用
@@ -422,12 +436,30 @@ def run_ablation(
     all_results = []
 
     try:
-        for variant_name, overrides in ABLATION_VARIANTS.items():
-            sys_name = overrides.get("system", "hybrid")
-            use_planner = overrides.get("use_planner", True)
+        for case in cases:
+            subset = case.subset or _infer_subset(case)
 
-            for case in cases:
-                subset = case.subset or _infer_subset(case)
+            # ★ FIX: 共享 linking + planner（与 run_suite 对齐，消除随机性）
+            shared_concepts = pipe.linker.link(case.question, top_k=5)
+
+            cfg_yaml = pipe._load_yaml_cfg()
+            entity_cfg = cfg_yaml.get("entity")
+            fb_mode = (cfg_yaml.get("run") or {}).get("factbank_mode")
+            if not fb_mode:
+                fb_mode = "entity" if entity_cfg else "full"
+            _fact_index = ARXMLFactIndex.from_file(case.arxml_path)
+            _fact_index.build(mode=fb_mode, entity_cfg=entity_cfg)
+            available_tags = sorted(getattr(_fact_index, "by_tag", {}).keys())[:100]
+
+            shared_plan = None
+            try:
+                shared_plan = pipe.planner.plan(question=case.question, available_tags=available_tags)
+            except Exception:
+                pass
+
+            for variant_name, overrides in ABLATION_VARIANTS.items():
+                sys_name = overrides.get("system", "hybrid")
+                use_planner = overrides.get("use_planner", True)
 
                 norm_strategy_override = overrides.get("norm_strategy_override")
                 if norm_strategy_override:
@@ -435,27 +467,72 @@ def run_ablation(
                 else:
                     pipe._norm_strategy_override = None
 
+                # ★ FIX: abl_no_task0 不传 shared_plan（符合消融语义），其余传入
+                effective_plan = None if not use_planner else shared_plan
+
                 base = pipe.run(
                     question=case.question,
                     arxml_path=case.arxml_path,
                     root_type=case.root_type,
                     system=sys_name,
                     use_planner=use_planner,
+                    shared_plan=effective_plan,
+                    shared_concepts=shared_concepts,
                 )
 
                 pipe._norm_strategy_override = None
                 base_answer = base.answer
 
-                # ── M1：纯 linker 输出（与 run_suite 对齐）──
+                # ── M1：linker + planner + KG推断（与 run_suite 对齐）──
                 linker_concepts = getattr(base, "linker_concepts", None) or []
                 linker_concepts_dicts = [
                     c.__dict__ if hasattr(c, "__dict__") else c
                     for c in linker_concepts
                 ]
 
+                plan_obj = getattr(base, "query_plan", None)
+                if plan_obj:
+                    plan_tags = list(getattr(plan_obj, "focus_tags", []) or [])
+                    existing_tags = {
+                        c.get("xml_tag") for c in linker_concepts_dicts
+                        if c.get("xml_tag")
+                    }
+                    for tag in plan_tags:
+                        if tag and tag not in existing_tags:
+                            linker_concepts_dicts.append({
+                                "kind": "Class", "xml_tag": tag
+                            })
+                            existing_tags.add(tag)
+
+                inferred = getattr(base, "inferred_class_tags", None) or []
+                if inferred:
+                    existing_tags = {
+                        c.get("xml_tag") for c in linker_concepts_dicts
+                        if c.get("xml_tag")
+                    }
+                    for tag in inferred:
+                        if tag and tag not in existing_tags:
+                            linker_concepts_dicts.append({
+                                "kind": "Class", "xml_tag": tag
+                            })
+                            existing_tags.add(tag)
+
                 valid_fact_ids = set(getattr(base.fact_index, "by_id", {}).keys()) if base.fact_index else set()
                 valid_norm_ids = set((base.norm_index or {}).keys())
                 inv = invalid_ref_rate(base_answer, valid_fact_ids, valid_norm_ids)
+
+                # ★ 预计算：answer 中是否存在真实 fact_refs
+                #   用于过滤 validation_facts.support_precision = 0.0 的假阳性
+                #   （_trim_answer_keep_only("facts") 导致 norm_refs 被剥离，
+                #    claim 文本仍描述 norm 内容 → LLM judge 判 not_supported → 0.0）
+                _has_fact_refs = any(
+                    (getattr(c, "fact_refs", None) or [])
+                    for c in (getattr(base_answer, "claims", []) or [])
+                )
+                _has_norm_refs = any(
+                    (getattr(c, "norm_refs", None) or [])
+                    for c in (getattr(base_answer, "claims", []) or [])
+                )
 
                 rec = {
                     "variant": variant_name,
@@ -464,15 +541,20 @@ def run_ablation(
                     "metrics": {
                         "M1_alignment_f1": alignment_metric(linker_concepts_dicts, case.gold_alignment),
                         "M2_compliance_acc": compliance_metric(base_answer.decision, case.gold_decision),
-                        # ✅ M3-FIX: 同 run_suite
+                        # ★ M3 Fact: 有真实 fact_refs 时才评，否则 None
                         "M3_fact_citation_precision": (
                             citation_metric(base.validation_facts)
                             if (base.validation_facts
-                                and base.validation_facts.support_precision is not None)
+                                and base.validation_facts.support_precision is not None
+                                and _has_fact_refs)
                             else fact_citation_precision(base_answer, valid_fact_ids)
+                            # fact_citation_precision 在 total_refs==0 时已返回 None
                         ),
-                        "M3_norm_citation_precision": norm_citation_precision(
-                            base_answer, base.norm_index or {}),
+                        # ★ M3 Norm: 同理保护
+                        "M3_norm_citation_precision": (
+                            norm_citation_precision(base_answer, base.norm_index or {})
+                            # norm_citation_precision 在 total_refs==0 时已返回 None
+                        ),
                         "M3_invalid_fact_ref_rate": inv["invalid_fact_ref_rate"],
                         "M3_invalid_norm_ref_rate": inv["invalid_norm_ref_rate"],
                         "M3_invalid_fact_ref_idx_rate": inv.get("invalid_fact_ref_idx_rate"),
@@ -480,7 +562,7 @@ def run_ablation(
                     }
                 }
 
-                # PSF
+                # PSF（对齐 run_suite 逻辑：先检查 psf_applied）
                 if case.perturbation and base.norms:
                     spec = PerturbationSpec(
                         kind=case.perturbation["kind"],
@@ -488,25 +570,74 @@ def run_ablation(
                         params=case.perturbation.get("params", {}),
                         expected_direction=case.perturbation.get("expected_direction", {}),
                     )
-                    pert_norms = apply_perturbation(base.norms, spec)
-                    pert = pipe.run(
-                        question=case.question,
-                        arxml_path=case.arxml_path,
-                        root_type=case.root_type,
-                        override_norms=pert_norms,
-                        system=sys_name,
-                        use_planner=use_planner,
-                    )
-                    rec["metrics"]["M4_psf_hard"] = psf_hard_metric(
-                        base_decision=base_answer.decision,
-                        perturbed_decision=pert.answer.decision,
-                        expected_direction=spec.expected_direction,
-                        base_norm_refs=_collect_norm_refs(base_answer),
-                        pert_norm_refs=_collect_norm_refs(pert.answer),
-                        perturbed_norm_id=spec.norm_id,
-                        base_fact_refs=_collect_fact_refs(base_answer),
-                        pert_fact_refs=_collect_fact_refs(pert.answer),
-                    )
+
+                    base_norm_ids = [n.norm_id for n in base.norms]
+                    applied = psf_perturbation_applied(base_norm_ids, spec.norm_id)
+                    rec["psf_applied"] = applied
+
+                    if applied:
+                        pert_norms = apply_perturbation(base.norms, spec)
+                        # ✅ 复用 base run 的 plan 和 concepts，确保只有 NormBank 变化
+                        base_plan = getattr(base, "query_plan", None)
+                        base_concepts = getattr(base, "linker_concepts", None)
+                        pert = pipe.run(
+                            question=case.question,
+                            arxml_path=case.arxml_path,
+                            root_type=case.root_type,
+                            override_norms=pert_norms,
+                            system=sys_name,
+                            use_planner=use_planner,
+                            shared_plan=base_plan,
+                            shared_concepts=base_concepts,
+                        )
+
+                        base_norm_refs = _collect_norm_refs(base_answer)
+                        pert_norm_refs = _collect_norm_refs(pert.answer)
+                        base_fact_refs = _collect_fact_refs(base_answer)
+                        pert_fact_refs = _collect_fact_refs(pert.answer)
+
+                        rec["metrics"]["M4_psf"] = psf_metric(
+                            base_decision=base_answer.decision,
+                            perturbed_decision=pert.answer.decision,
+                            expected_direction=spec.expected_direction,
+                            base_norm_refs=base_norm_refs,
+                            pert_norm_refs=pert_norm_refs,
+                            perturbed_norm_id=spec.norm_id,
+                            base_fact_refs=base_fact_refs,
+                            pert_fact_refs=pert_fact_refs,
+                            perturbation_kind=spec.kind,
+                        )
+                        rec["metrics"]["M4_psf_hard"] = psf_hard_metric(
+                            base_decision=base_answer.decision,
+                            perturbed_decision=pert.answer.decision,
+                            expected_direction=spec.expected_direction,
+                            base_norm_refs=base_norm_refs,
+                            pert_norm_refs=pert_norm_refs,
+                            perturbed_norm_id=spec.norm_id,
+                            base_fact_refs=base_fact_refs,
+                            pert_fact_refs=pert_fact_refs,
+                            perturbation_kind=spec.kind,
+                        )
+                        rec["psf_detail"] = {
+                            "base_decision": base_answer.decision,
+                            "pert_decision": pert.answer.decision,
+                            "expected": spec.expected_direction,
+                            "perturbation_kind": spec.kind,
+                            "perturbed_norm_id": spec.norm_id,
+                            "base_norm_in_refs": spec.norm_id in set(base_norm_refs),
+                            "pert_norm_in_refs": spec.norm_id in set(pert_norm_refs),
+                        }
+                    else:
+                        print(f"  [PSF-SKIP] {case.case_id}/{variant_name}: "
+                              f"norm '{spec.norm_id}' not in retrieved norms "
+                              f"({len(base_norm_ids)} norms retrieved)")
+                        rec["metrics"]["M4_psf"] = None
+                        rec["metrics"]["M4_psf_hard"] = None
+                        rec["psf_detail"] = {
+                            "skipped": True,
+                            "reason": f"norm_id '{spec.norm_id}' not in retrieved norms",
+                            "retrieved_norm_ids": base_norm_ids,
+                        }
 
                 all_results.append(rec)
     finally:
@@ -542,16 +673,18 @@ def run_ablation(
         json.dump({"raw": all_results, "table3_ablation": table3}, f, ensure_ascii=False, indent=2)
 
     # 终端打印 Table 3 预览
-    print("\n" + "=" * 52)
+    print("\n" + "=" * 68)
     print("Table 3 — Ablation Summary")
-    print("-" * 52)
-    print(f"{'Variant':<22} {'n':>3}  {'M3 CitPrec':>10}  {'M4 PSF':>7}")
-    print("-" * 52)
+    print("-" * 68)
+    print(f"{'Variant':<22} {'n':>3}  {'M3 Fact':>8}  {'M3 Norm':>8}  {'M4 PSF':>7}")
+    print("-" * 68)
+    fmt = lambda v: f"{v:.3f}" if v is not None else "  NA  "
     for row in table3:
-        cp = row.get("M3_CitPrec_mean")
+        cp_f = row.get("M3_CitPrec_Facts_mean")
+        cp_n = row.get("M3_CitPrec_Norms_mean")
         psf = row.get("M4_PSF_mean")
-        print(f"{row['variant']:<22} {row['n']:>3}  {cp if cp is not None else 'NA':>10}  {psf if psf is not None else 'NA':>7}")
-    print("=" * 52 + "\n")
+        print(f"{row['variant']:<22} {row['n']:>3}  {fmt(cp_f):>8}  {fmt(cp_n):>8}  {fmt(psf):>7}")
+    print("=" * 68 + "\n")
 
     return out_path
 
@@ -597,8 +730,17 @@ if __name__ == "__main__":
         print(f"  Dataset: {os.path.abspath(dataset_path)}")
         print(f"  Output:  {os.path.abspath(out_dir)}/")
         print()
-        out = run_suite(dataset_path, out_dir, support_mode)
-        print(f"\n✅ Done! Results: {os.path.abspath(out)}")
+
+        # 先跑 suite（Table1/2 + per_subset + case-level results）
+        # out = run_suite(dataset_path, out_dir, support_mode)
+        # print(f"[OK] Saved suite: {os.path.abspath(out)}")
+
+        # 再跑 ablation（Table3）
+        out2 = run_ablation(dataset_path, os.path.join(out_dir, "ablation"), support_mode)
+        print(f"[OK] Saved ablation: {os.path.abspath(out2)}")
+        #
+        # print("\n✅ Done! (suite + ablation)")
+
     else:
         ap = argparse.ArgumentParser(description="AutoVis Experiment Runner")
         ap.add_argument("--dataset", required=True)

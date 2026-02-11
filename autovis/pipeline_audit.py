@@ -113,11 +113,14 @@ class AuditPipeline:
         sql = re.sub(r"^\s*```(?:sql)?\s*", "", sql, flags=re.I)
         sql = re.sub(r"\s*```\s*$", "", sql).strip()
 
-        # ✅ 允许末尾一个分号：先剥掉
+        # 先裁剪：只保留第一条语句（防止 LLM 把解释写在分号后面）
+        sql, _rest = self._split_first_statement(sql)
+
+        # 允许末尾一个分号（裁剪后理论上不会有；防御性保留）
         sql = re.sub(r";\s*$", "", sql).strip()
 
-        # ✅ 禁止多语句：中间仍出现分号就拒绝
-        if ";" in sql:
+        # 若仍有未加引号分号（多语句）则拒绝
+        if self._contains_unquoted_semicolon(sql):
             raise ValueError("SQL contains ';' (disallowed; only a single statement allowed)")
 
         # 禁止注释（避免绕过）
@@ -133,6 +136,37 @@ class AuditPipeline:
             raise ValueError("Dangerous SQL keyword detected")
 
         return sql
+
+    @staticmethod
+    def _split_first_statement(sql: str):
+        """Split at the first semicolon that is NOT inside quotes."""
+        in_single = False
+        in_double = False
+        i = 0
+        while i < len(sql):
+            ch = sql[i]
+            if ch == "'" and not in_double:
+                # handle escaped '' in SQL
+                if in_single and i + 1 < len(sql) and sql[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = not in_single
+            elif ch == '"' and not in_single:
+                # handle escaped "" (rare but safe)
+                if in_double and i + 1 < len(sql) and sql[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = not in_double
+            elif ch == ";" and not in_single and not in_double:
+                return sql[:i].strip(), sql[i + 1:].strip()
+            i += 1
+        return sql.strip(), ""
+
+    @staticmethod
+    def _contains_unquoted_semicolon(sql: str) -> bool:
+        stmt, rest = AuditPipeline._split_first_statement(sql)
+        # 如果 split 后 rest 为空，说明没有未加引号的分号
+        return bool(rest)
 
     def _cfg_to_dict(self) -> dict:
         """将 AppConfig 转为 canonicalize 期望的字典格式（保持与 main.py 口径一致）"""
@@ -649,8 +683,39 @@ class AuditPipeline:
 
         # 2) LLM -> SQL
         schema_hint = "facts(fact_id TEXT, tag TEXT, xpath TEXT, text TEXT, xml TEXT)"
-        sql = self.generator.plan_sql(question=question, schema_hint=schema_hint)
-        sql = self._safe_sql(sql)
+        sql_raw = self.generator.plan_sql(question=question, schema_hint=schema_hint)
+        try:
+            sql = self._safe_sql(sql_raw)
+        except ValueError as e:
+            print(f"   [B3] Text2SQL: invalid SQL from LLM ({e}); returning unknown fallback")
+            from autovis.generation.models import AnswerBundle as _AB, Claim as _C
+            fallback_answer = _AB(
+                answer="Invalid SQL returned by the LLM after safety checks. "
+                       "Unable to answer based on Text-to-SQL retrieval alone.",
+                decision="unknown",
+                claims=[_C(
+                    claim_id="B3F0",
+                    text=f"SQL rejected by safety filter: {str(e)}",
+                    kind="reason",
+                    fact_refs=[],
+                    norm_refs=[],
+                )],
+                aligned_concepts=aligned or [],
+            )
+            report = self.validator.validate(fallback_answer, fact_index, {})
+            return AuditRunResult(
+                system="b3_text2sql",
+                answer=fallback_answer,
+                facts=[],
+                norms=[],
+                validation=report,
+                validation_facts=None,
+                validation_norms=None,
+                fact_index=fact_index,
+                norm_index={},
+                linker_concepts=concepts,
+                query_plan=plan,
+            )
 
         # 3) execute + fetch
         try:

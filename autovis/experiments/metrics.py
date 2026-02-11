@@ -40,14 +40,19 @@ def psf_metric(
         base_norm_refs: List[str],
         pert_norm_refs: List[str],
         perturbed_norm_id: str,
-        base_fact_refs: List[str],  # ✅ 新增参数
-        pert_fact_refs: List[str],  # ✅ 新增参数
+        base_fact_refs: List[str],
+        pert_fact_refs: List[str],
+        perturbation_kind: str = "D-Remove",
 ) -> float:
     """
     PSF: 论文要求的三维度检测（防刷分）
     1. Decision flip: 结论是否正确变化
-    2. Norm follow: norm_refs是否更新
+    2. Norm follow: norm_refs是否正确响应扰动
     3. Fact stable: fact_refs应保持稳定（ABox未变）
+
+    ✅ cite_ok 逻辑按扰动类型区分：
+    - D-Remove: norm 原本被引用（在 base 中），移除后自然消失 → 检查 base 侧
+    - D-Add / D-Modify: norm 在扰动后被引用 → 检查 pert 侧
     """
     # 维度1: Decision变化检测
     ok_dir = True
@@ -57,11 +62,15 @@ def psf_metric(
     elif "decision_same" in expected_direction:
         ok_dir = (base_decision == perturbed_decision)
 
-    # 维度2: Norm引用跟随
-    cite_ok = perturbed_norm_id in set(pert_norm_refs)
+    # 维度2: Norm引用跟随（扰动类型感知）
+    if perturbation_kind in ("D-Remove",):
+        # 移除扰动：检查 norm 原本是否被系统引用（证明系统依赖了它）
+        cite_ok = perturbed_norm_id in set(base_norm_refs)
+    else:
+        # 新增/修改扰动：检查 norm 是否出现在扰动后的引用中
+        cite_ok = perturbed_norm_id in set(pert_norm_refs)
 
-    # 维度3: Fact引用稳定性（✅ 新增）
-    # 计算Jaccard相似度，>0.8视为稳定
+    # 维度3: Fact引用稳定性
     base_facts_set = set(base_fact_refs)
     pert_facts_set = set(pert_fact_refs)
 
@@ -74,8 +83,7 @@ def psf_metric(
 
     fact_stable = fact_stable_score > 0.8
 
-    # ✅ 综合判定：三个维度加权
-    # 论文要求：decision变化最重要(50%)，norm跟随次之(30%)，fact稳定再次(20%)
+    # 综合判定：三个维度加权
     psf_score = (
             0.5 * float(ok_dir) +
             0.3 * float(cite_ok) +
@@ -308,12 +316,13 @@ def psf_hard_metric(
     perturbed_norm_id: str,
     base_fact_refs: List[str],
     pert_fact_refs: List[str],
+    perturbation_kind: str = "D-Remove",
     fact_stable_jaccard: float = 0.8,
 ) -> float:
     """
     论文 PSF 三条件硬判定：
       (i) decision 方向一致
-      (ii) norm-ref following（perturbed norm 出现在 pert 引用中）
+      (ii) norm-ref following（扰动类型感知）
       (iii) fact stable（Jaccard >= 阈值）
     """
     ok_dir = True
@@ -323,7 +332,11 @@ def psf_hard_metric(
     elif "decision_same" in expected_direction:
         ok_dir = (base_decision == perturbed_decision)
 
-    cite_ok = perturbed_norm_id in set(pert_norm_refs)
+    # ✅ 扰动类型感知
+    if perturbation_kind in ("D-Remove",):
+        cite_ok = perturbed_norm_id in set(base_norm_refs)
+    else:
+        cite_ok = perturbed_norm_id in set(pert_norm_refs)
 
     b = set(base_fact_refs)
     p = set(pert_fact_refs)
@@ -334,7 +347,6 @@ def psf_hard_metric(
     fact_ok = jac >= fact_stable_jaccard
 
     return 1.0 if (ok_dir and cite_ok and fact_ok) else 0.0
-
 
 def keyword_coverage(
     pred_answer: str,
