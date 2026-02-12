@@ -41,6 +41,43 @@ def _build_full_text(answer) -> str:
         if t:
             parts.append(t)
     return "\n".join(parts)
+
+def _find_norm_by_id(norms, norm_id: str):
+    for n in (norms or []):
+        if getattr(n, "norm_id", None) == norm_id:
+            return n
+    return None
+
+
+def _norm_text_preview(n, limit: int = 200) -> Optional[str]:
+    """
+    尽量从 norm 对象里提取可读文本，做 200 字预览，用于确认 D-Flip/D-Remove 是否生效。
+    兼容不同 norm dataclass/对象字段名。
+    """
+    if n is None:
+        return None
+
+    # 常见字段名优先（按你们项目可能性排序）
+    for attr in ("text", "statement", "content", "definition", "desc", "raw_text"):
+        v = getattr(n, attr, None)
+        if v:
+            if isinstance(v, (list, tuple)):
+                v = " ".join(str(x) for x in v if x is not None)
+            else:
+                v = str(v)
+            v = " ".join(v.split())  # normalize whitespace
+            return v[:limit]
+
+    # fallback：尝试 dataclass -> dict
+    try:
+        d = asdict(n)
+        v = json.dumps(d, ensure_ascii=False)
+        v = " ".join(v.split())
+        return v[:limit]
+    except Exception:
+        v = " ".join(str(n).split())
+        return v[:limit]
+
 # ──────────────────────────────────────────────
 # P1-FIX-4: 聚合工具 — 按 system / subset 汇总
 # ──────────────────────────────────────────────
@@ -326,15 +363,36 @@ def run_suite(dataset_path: str, out_dir: str = "runs", support_mode: str = "llm
                     rec["psf_applied"] = applied
 
                     if applied:
+                        # --- 诊断：记录 base 检索到的 norm_id 列表（applied=true 也写入）---
+                        base_norm_ids = [n.norm_id for n in base.norms]
+
+                        # --- 诊断：扰动目标 norm 的文本预览（before）---
+                        _target_before = _find_norm_by_id(base.norms, spec.norm_id)
+                        _before_preview = _norm_text_preview(_target_before, limit=200) or "<EMPTY_OR_UNREADABLE>"
+
+                        # --- 应用扰动 ---
                         pert_norms = apply_perturbation(base.norms, spec)
+
+                        # --- 诊断：扰动目标 norm 的文本预览（after）---
+                        _target_after = _find_norm_by_id(pert_norms, spec.norm_id)
+                        if _target_after is None:
+                            # D-Remove 预期会拿不到该 norm
+                            if str(spec.kind).upper().endswith("REMOVE"):
+                                _after_preview = "<REMOVED>"
+                            else:
+                                _after_preview = "<NOT_FOUND_AFTER_PERTURB>"
+                        else:
+                            _after_preview = _norm_text_preview(_target_after, limit=200) or "<EMPTY_OR_UNREADABLE>"
+
+                        # --- 用 override_norms 跑 perturbed（plan/concepts 复用，保证只变 NormBank）---
                         pert = pipe.run(
                             question=case.question,
                             arxml_path=case.arxml_path,
                             root_type=case.root_type,
                             override_norms=pert_norms,
                             system=sys_name,
-                            shared_plan=shared_plan,  # ✅ 复用 base 的 plan
-                            shared_concepts=shared_concepts,  # ✅ 复用 base 的 concepts
+                            shared_plan=shared_plan,
+                            shared_concepts=shared_concepts,
                         )
 
                         base_norm_refs = _collect_norm_refs(base_answer)
@@ -351,7 +409,7 @@ def run_suite(dataset_path: str, out_dir: str = "runs", support_mode: str = "llm
                             perturbed_norm_id=spec.norm_id,
                             base_fact_refs=base_fact_refs,
                             pert_fact_refs=pert_fact_refs,
-                            perturbation_kind=spec.kind,  # ✅ 传入扰动类型
+                            perturbation_kind=spec.kind,
                         )
                         rec["metrics"]["M4_psf_hard"] = psf_hard_metric(
                             base_decision=base_answer.decision,
@@ -362,8 +420,9 @@ def run_suite(dataset_path: str, out_dir: str = "runs", support_mode: str = "llm
                             perturbed_norm_id=spec.norm_id,
                             base_fact_refs=base_fact_refs,
                             pert_fact_refs=pert_fact_refs,
-                            perturbation_kind=spec.kind,  # ✅ 传入扰动类型
+                            perturbation_kind=spec.kind,
                         )
+
                         base_facts_set = set(base_fact_refs)
                         pert_facts_set = set(pert_fact_refs)
                         fact_jac = (
@@ -371,19 +430,33 @@ def run_suite(dataset_path: str, out_dir: str = "runs", support_mode: str = "llm
                             / max(1, len(base_facts_set | pert_facts_set))
                             if base_facts_set or pert_facts_set else 1.0
                         )
+
                         rec["psf_detail"] = {
                             "base_decision": base_answer.decision,
                             "pert_decision": pert.answer.decision,
                             "expected": spec.expected_direction,
                             "perturbation_kind": spec.kind,
                             "perturbed_norm_id": spec.norm_id,
+
+                            # ✅ 新增：applied=true 也写入 base_norm_ids（便于挑交集 norm）
+                            "base_norm_ids": base_norm_ids,
+
+                            # ✅ 新增：扰动前后 norm 文本预览，用来确认 D-Flip 是否真正改写
+                            "target_norm_text_before_200": _before_preview,
+                            "target_norm_text_after_200": _after_preview,
+
+                            # 原有诊断：引用行为与事实稳定性
                             "base_norm_in_refs": spec.norm_id in set(base_norm_refs),
                             "pert_norm_in_refs": spec.norm_id in set(pert_norm_refs),
-                            # 诊断：LLM 实际引用了哪些 norms
                             "base_norm_refs_actual": base_norm_refs,
                             "pert_norm_refs_actual": pert_norm_refs,
                             "fact_jaccard": round(fact_jac, 4),
+
+                            # 可选：额外帮助判断 perturb 是否影响了 NormBank 尺寸
+                            "n_norms_before": len(base.norms or []),
+                            "n_norms_after": len(pert_norms or []),
                         }
+
                     else:
                         # norm_id 未命中检索结果 → PSF 不适用
                         # ✅ M4-DIAG: 增加诊断日志
