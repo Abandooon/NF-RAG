@@ -22,14 +22,14 @@ from autovis.experiments.metrics import (
 
 def _collect_fact_refs(answer) -> List[str]:
     out = []
-    for c in answer.claims:
+    for c in (getattr(answer, "claims", []) or []):  # ★ None-safe
         out.extend(c.fact_refs or [])
     return out
 
 
 def _collect_norm_refs(answer) -> List[str]:
     out = []
-    for c in answer.claims:
+    for c in (getattr(answer, "claims", []) or []):  # ★ None-safe
         out.extend(c.norm_refs or [])
     return out
 
@@ -237,7 +237,14 @@ def run_suite(dataset_path: str, out_dir: str = "runs", support_mode: str = "llm
 
                 m1_prf = alignment_prf(linker_concepts_dicts, case.gold_alignment)
                 m1_aug_prf = alignment_prf(aug_concepts_dicts, case.gold_alignment)
-
+                # ★ FIX: 预计算 — answer 中是否存在真实引用
+                #   B3 fallback claim 有空 fact_refs/norm_refs → support_precision=0.0
+                #   但语义上是"无引用可评"而非"引用全错"，应报 None
+                _has_any_refs = any(
+                    (getattr(c, "fact_refs", None) or [])
+                    or (getattr(c, "norm_refs", None) or [])
+                    for c in (getattr(base_answer, "claims", []) or [])
+                )
                 rec = {
                     "system": sys_name,
                     "subset": subset,
@@ -282,9 +289,12 @@ def run_suite(dataset_path: str, out_dir: str = "runs", support_mode: str = "llm
 
                         # ── M3: Citation Quality ──
                         # ✅ 主口径：overall support_precision（完整 answer，facts+norms 共同验证）
+                        # ★ FIX: B3 fallback 等无真实引用的 case 报 None 而非 0.0
                         "M3_support_precision_overall": (
                             base.validation.support_precision
-                            if base.validation and base.validation.support_precision is not None
+                            if (base.validation
+                                and base.validation.support_precision is not None
+                                and _has_any_refs)
                             else None
                         ),
                         # ⚠️ 不再输出 split-channel support_precision
@@ -732,14 +742,14 @@ if __name__ == "__main__":
         print()
 
         # 先跑 suite（Table1/2 + per_subset + case-level results）
-        # out = run_suite(dataset_path, out_dir, support_mode)
-        # print(f"[OK] Saved suite: {os.path.abspath(out)}")
+        out = run_suite(dataset_path, out_dir, support_mode)
+        print(f"[OK] Saved suite: {os.path.abspath(out)}")
 
         # 再跑 ablation（Table3）
         out2 = run_ablation(dataset_path, os.path.join(out_dir, "ablation"), support_mode)
         print(f"[OK] Saved ablation: {os.path.abspath(out2)}")
         #
-        # print("\n✅ Done! (suite + ablation)")
+        print("\n✅ Done! (suite + ablation)")
 
     else:
         ap = argparse.ArgumentParser(description="AutoVis Experiment Runner")
