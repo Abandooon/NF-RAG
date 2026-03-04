@@ -502,6 +502,233 @@ ABLATION_VARIANTS = {
 }
 
 
+
+# ──────────────────────────────────────────────
+# Budget Sweep：检索预算敏感性分析（审稿意见补充实验）
+# ──────────────────────────────────────────────
+BUDGET_SWEEP_VARIANTS = [
+    {"H": 1, "kN": 10, "kF": 4},
+    {"H": 1, "kN": 20, "kF": 4},
+    {"H": 3, "kN": 10, "kF": 4},
+    {"H": 3, "kN": 20, "kF": 4},   # ← 当前默认设置，作为参照点
+    {"H": 3, "kN": 10, "kF": 8},
+    {"H": 3, "kN": 20, "kF": 8},
+    {"H": 4, "kN": 10, "kF": 4},
+    {"H": 4, "kN": 20, "kF": 4},
+]
+
+
+def run_budget_sweep(
+    dataset_path: str,
+    out_dir: str = "runs/budget_sweep",
+    support_mode: str = "llm_judge",
+) -> str:
+    """
+    审稿意见补充实验：Retrieval Budget Sensitivity Analysis
+    - 变量：H (max_inheritance_hops), kN (topk_norms), kF (top_k_facts_per_tag)
+    - 只跑 hybrid 系统（审稿人只关心主框架的可扩展性）
+    - 不运行 PSF 扰动（budget sweep 不涉及 NormBank 内容变化）
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    cases = load_jsonl(dataset_path)
+    pipe = AuditPipeline()
+    pipe.validator.support_mode = support_mode
+
+    all_results = []
+
+    try:
+        for case in cases:
+            subset = case.subset or _infer_subset(case)
+
+            # ---- 共享 linking + planner（每个 case 只调一次，与 run_ablation 对齐）----
+            shared_concepts = pipe.linker.link(case.question, top_k=5)
+
+            cfg_yaml = pipe._load_yaml_cfg()
+            entity_cfg = cfg_yaml.get("entity")
+            fb_mode = (cfg_yaml.get("run") or {}).get("factbank_mode")
+            if not fb_mode:
+                fb_mode = "entity" if entity_cfg else "full"
+            _fact_index = ARXMLFactIndex.from_file(case.arxml_path)
+            _fact_index.build(mode=fb_mode, entity_cfg=entity_cfg)
+            available_tags = sorted(getattr(_fact_index, "by_tag", {}).keys())[:100]
+
+            shared_plan = None
+            try:
+                shared_plan = pipe.planner.plan(question=case.question, available_tags=available_tags)
+            except Exception:
+                pass
+
+            for v in BUDGET_SWEEP_VARIANTS:
+                variant_label = f"H{v['H']}_kN{v['kN']}_kF{v['kF']}"
+                print(f"  [BUDGET] {case.case_id} / {variant_label}")
+
+                # ★ 差异点 1：构造 plan override（注入 kN, kF）
+                if shared_plan is not None:
+                    try:
+                        modified_plan = shared_plan.model_copy(
+                            update={"topk_norms": v["kN"], "top_k_facts_per_tag": v["kF"]})
+                    except AttributeError:
+                        # Pydantic v1 fallback
+                        modified_plan = shared_plan.copy(
+                            update={"topk_norms": v["kN"], "top_k_facts_per_tag": v["kF"]})
+                else:
+                    modified_plan = None
+
+                # ★ 差异点 2：构造 retrieval override（注入 H）
+                retrieval_override = {"max_inheritance_hops": v["H"]}
+
+                base = pipe.run(
+                    question=case.question,
+                    arxml_path=case.arxml_path,
+                    root_type=case.root_type,
+                    system="hybrid",
+                    shared_plan=modified_plan,
+                    shared_concepts=shared_concepts,
+                    retrieval_override=retrieval_override,  # ✅ 新增参数
+                )
+                base_answer = base.answer
+
+                # ── M1：linker + planner + KG推断（与 run_ablation 对齐）──
+                linker_concepts = getattr(base, "linker_concepts", None) or []
+                linker_concepts_dicts = [
+                    c.__dict__ if hasattr(c, "__dict__") else c
+                    for c in linker_concepts
+                ]
+
+                plan_obj = getattr(base, "query_plan", None)
+                if plan_obj:
+                    plan_tags = list(getattr(plan_obj, "focus_tags", []) or [])
+                    existing_tags = {
+                        c.get("xml_tag") for c in linker_concepts_dicts
+                        if c.get("xml_tag")
+                    }
+                    for tag in plan_tags:
+                        if tag and tag not in existing_tags:
+                            linker_concepts_dicts.append({
+                                "kind": "Class", "xml_tag": tag
+                            })
+                            existing_tags.add(tag)
+
+                inferred = getattr(base, "inferred_class_tags", None) or []
+                if inferred:
+                    existing_tags = {
+                        c.get("xml_tag") for c in linker_concepts_dicts
+                        if c.get("xml_tag")
+                    }
+                    for tag in inferred:
+                        if tag and tag not in existing_tags:
+                            linker_concepts_dicts.append({
+                                "kind": "Class", "xml_tag": tag
+                            })
+                            existing_tags.add(tag)
+
+                valid_fact_ids = set(getattr(base.fact_index, "by_id", {}).keys()) if base.fact_index else set()
+                valid_norm_ids = set((base.norm_index or {}).keys())
+                inv = invalid_ref_rate(base_answer, valid_fact_ids, valid_norm_ids)
+
+                _has_fact_refs = any(
+                    (getattr(c, "fact_refs", None) or [])
+                    for c in (getattr(base_answer, "claims", []) or [])
+                )
+                _has_norm_refs = any(
+                    (getattr(c, "norm_refs", None) or [])
+                    for c in (getattr(base_answer, "claims", []) or [])
+                )
+
+                rec = {
+                    "variant": variant_label,
+                    "budget": v,
+                    "case_id": case.case_id,
+                    "subset": subset,
+                    "n_facts_retrieved": len(base.facts or []),
+                    "n_norms_retrieved": len(base.norms or []),
+                    "metrics": {
+                        "M1_alignment_f1": alignment_metric(linker_concepts_dicts, case.gold_alignment),
+                        "M2_compliance_acc": compliance_metric(base_answer.decision, case.gold_decision),
+                        "M2_keyword_coverage": keyword_coverage(
+                            _build_full_text(base_answer), case.gold_keywords),
+                        "M2_f1_score": f1_score_qa(base_answer.answer, case.gold_answer) if case.gold_answer else None,
+                        # ★ M3 Fact: 有真实 fact_refs 时才评，否则 None
+                        "M3_fact_citation_precision": (
+                            citation_metric(base.validation_facts)
+                            if (base.validation_facts
+                                and base.validation_facts.support_precision is not None
+                                and _has_fact_refs)
+                            else fact_citation_precision(base_answer, valid_fact_ids)
+                        ),
+                        # ★ M3 Norm: 同理保护
+                        "M3_norm_citation_precision": (
+                            norm_citation_precision(base_answer, base.norm_index or {})
+                        ),
+                        "M3_invalid_fact_ref_rate": inv["invalid_fact_ref_rate"],
+                        "M3_invalid_norm_ref_rate": inv["invalid_norm_ref_rate"],
+                        "M3_invalid_fact_ref_idx_rate": inv.get("invalid_fact_ref_idx_rate"),
+                        "M3_invalid_norm_ref_idx_rate": inv.get("invalid_norm_ref_idx_rate"),
+                    }
+                }
+
+                # ★ 差异点 3：不运行 PSF（budget sweep 不涉及 NormBank 内容扰动）
+                all_results.append(rec)
+    finally:
+        pipe.close()
+
+    # ── 聚合 table_budget_sweep ──
+    by_var: Dict[str, List[Dict]] = defaultdict(list)
+    for r in all_results:
+        by_var[r["variant"]].append(r)
+
+    table_sweep = []
+    for vname, recs in by_var.items():
+        ms = [r["metrics"] for r in recs]
+        table_sweep.append({
+            "variant": vname,
+            "budget": recs[0]["budget"],
+            "n": len(recs),
+            "n_facts_mean": _safe_mean([r.get("n_facts_retrieved") for r in recs]),
+            "n_norms_mean": _safe_mean([r.get("n_norms_retrieved") for r in recs]),
+            "M2_Acc_mean": _safe_mean([m.get("M2_compliance_acc") for m in ms]),
+            "M2_KWCov_mean": _safe_mean([m.get("M2_keyword_coverage") for m in ms]),
+            "M3_CitPrec_Facts_mean": _safe_mean(
+                [m.get("M3_fact_citation_precision") for m in ms
+                 if m.get("M3_fact_citation_precision") is not None]),
+            "M3_CitPrec_Norms_mean": _safe_mean(
+                [m.get("M3_norm_citation_precision") for m in ms
+                 if m.get("M3_norm_citation_precision") is not None]),
+            "M3_InvalidNorm_mean": _safe_mean(
+                [m.get("M3_invalid_norm_ref_rate") for m in ms]),
+            "M3_InvalidFact_mean": _safe_mean(
+                [m.get("M3_invalid_fact_ref_rate") for m in ms]),
+        })
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_path = os.path.join(out_dir, f"budget_sweep_{ts}.json")
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump({"raw": all_results, "table_budget_sweep": table_sweep}, f, ensure_ascii=False, indent=2)
+
+    # 终端打印 Table 预览
+    print("\n" + "=" * 88)
+    print("Table — Budget Sweep Summary (Retrieval Sensitivity)")
+    print("-" * 88)
+    print(f"{'Variant':<22} {'n':>3}  {'#F':>5}  {'#N':>5}  {'M2Acc':>7}  {'M3 Fact':>8}  {'M3 Norm':>8}  {'InvN':>6}")
+    print("-" * 88)
+    fmt = lambda val: f"{val:.3f}" if val is not None else "  NA  "
+    for row in table_sweep:
+        nf = row.get("n_facts_mean")
+        nn = row.get("n_norms_mean")
+        m2 = row.get("M2_Acc_mean")
+        cp_f = row.get("M3_CitPrec_Facts_mean")
+        cp_n = row.get("M3_CitPrec_Norms_mean")
+        inv_n = row.get("M3_InvalidNorm_mean")
+        nf_s = f"{nf:.1f}" if nf is not None else "  NA "
+        nn_s = f"{nn:.1f}" if nn is not None else "  NA "
+        print(f"{row['variant']:<22} {row['n']:>3}  {nf_s:>5}  {nn_s:>5}  {fmt(m2):>7}  {fmt(cp_f):>8}  {fmt(cp_n):>8}  {fmt(inv_n):>6}")
+    print("=" * 88 + "\n")
+
+    print(f"[OK] Saved budget_sweep: {out_path}")
+    return out_path
+
+
+
 def run_ablation(
     dataset_path: str,
     out_dir: str = "runs/ablation",
@@ -801,7 +1028,9 @@ if __name__ == "__main__":
         print("=" * 72)
 
         # ↓↓↓ 默认参数，可直接改 ↓↓↓
-        dataset_path = "datasets/minimal_test.jsonl"
+        # dataset_path = "datasets/minimal_test.jsonl"
+        #  budget_sweep实验数据集
+        dataset_path = "datasets/budget_sweep.jsonl"
         out_dir      = "runs"
         support_mode = "llm_judge"
         # ↑↑↑ 默认参数 ↑↑↑
@@ -814,15 +1043,21 @@ if __name__ == "__main__":
         print(f"  Output:  {os.path.abspath(out_dir)}/")
         print()
 
-        # 先跑 suite（Table1/2 + per_subset + case-level results）
-        out = run_suite(dataset_path, out_dir, support_mode)
-        print(f"[OK] Saved suite: {os.path.abspath(out)}")
-
-        # 再跑 ablation（Table3）
-        out2 = run_ablation(dataset_path, os.path.join(out_dir, "ablation"), support_mode)
-        print(f"[OK] Saved ablation: {os.path.abspath(out2)}")
+        # # 先跑 suite（Table1/2 + per_subset + case-level results）
+        # out = run_suite(dataset_path, out_dir, support_mode)
+        # print(f"[OK] Saved suite: {os.path.abspath(out)}")
         #
-        print("\n✅ Done! (suite + ablation)")
+        # # 再跑 ablation（Table3）
+        # out2 = run_ablation(dataset_path, os.path.join(out_dir, "ablation"), support_mode)
+        # print(f"[OK] Saved ablation: {os.path.abspath(out2)}")
+        #
+        # print("\n✅ Done! (suite + ablation)")
+
+        # ═══ 只跑 Budget Sweep（审稿意见补充实验）═══
+        out3 = run_budget_sweep(dataset_path, os.path.join(out_dir, "budget_sweep"), support_mode)
+        print(f"[OK] Saved budget_sweep: {os.path.abspath(out3)}")
+
+        print("\n✅ Done! (budget_sweep only)")
 
     else:
         ap = argparse.ArgumentParser(description="AutoVis Experiment Runner")
@@ -831,6 +1066,7 @@ if __name__ == "__main__":
         ap.add_argument("--support_mode", default="llm_judge",
                         choices=["llm_judge", "heuristic", "off"])
         ap.add_argument("--ablation", action="store_true", help="Run ablation only")
+        ap.add_argument("--budget_sweep", action="store_true", help="Run retrieval budget sweep only")
         ap.add_argument("--all", action="store_true", help="Run suite + tables + ablation")
         args = ap.parse_args()
 
@@ -839,9 +1075,14 @@ if __name__ == "__main__":
             print(f"[OK] Saved suite: {out}")
             out2 = run_ablation(args.dataset, os.path.join(args.out_dir, "ablation"), args.support_mode)
             print(f"[OK] Saved ablation: {out2}")
+            out3 = run_budget_sweep(args.dataset, os.path.join(args.out_dir, "budget_sweep"), args.support_mode)
+            print(f"[OK] Saved budget_sweep: {out3}")
         elif args.ablation:
             out = run_ablation(args.dataset, os.path.join(args.out_dir, "ablation"), args.support_mode)
             print(f"[OK] Saved ablation: {out}")
+        elif args.budget_sweep:
+            out = run_budget_sweep(args.dataset, os.path.join(args.out_dir, "budget_sweep"), args.support_mode)
+            print(f"[OK] Saved budget_sweep: {out}")
         else:
             out = run_suite(args.dataset, args.out_dir, args.support_mode)
             print(f"[OK] Saved: {out}")

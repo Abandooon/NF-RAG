@@ -380,6 +380,7 @@ class AuditPipeline:
             system: str = "hybrid",
             shared_plan: Optional[Any] = None,  # ✅ 新增：外部传入共享 plan
             shared_concepts: Optional[List[Any]] = None,  # ✅ 新增：外部传入共享 linker 结果
+            retrieval_override: Optional[Dict[str, Any]] = None,  # ✅ Budget Sweep：检索参数 override
     ) -> AuditRunResult:
 
         # Task-0: linking（优先使用共享结果）
@@ -424,7 +425,8 @@ class AuditPipeline:
 
         # 分发到不同 system
         if system == "hybrid":
-            return self._run_hybrid(question, root_type, concepts, aligned, fact_index, plan, override_norms)
+            return self._run_hybrid(question, root_type, concepts, aligned, fact_index, plan, override_norms,
+                                    retrieval_override=retrieval_override)
         if system == "b1_direct":
             return self._run_b1_direct(question, root_type, concepts, aligned, fact_index, plan, override_norms)
         if system == "b2_naive_rag":
@@ -433,7 +435,8 @@ class AuditPipeline:
             return self._run_b3_text2sql(question, root_type, concepts, aligned, fact_index, plan)
         raise ValueError(f"Unknown system: {system}")
 
-    def _run_hybrid(self, question, root_type, concepts, aligned, fact_index, plan, override_norms):
+    def _run_hybrid(self, question, root_type, concepts, aligned, fact_index, plan, override_norms,
+                    retrieval_override=None):
         tags = list(getattr(plan, "focus_tags", []) or [])
         if not tags:
             tags = [c.xml_tag for c in concepts if getattr(c, "xml_tag", None)]
@@ -482,12 +485,17 @@ class AuditPipeline:
                 "meta_attr_desc": meta_attr_desc,
             }
 
+            # ✅ Budget Sweep：先构造 cfg_dict，再注入 retrieval override
+            _cfg_dict = self._cfg_to_dict()
+            if retrieval_override:
+                _cfg_dict["retrieval"].update(retrieval_override)
+
             norms = select_and_canonicalize_norms(
                 kg_connector=self.kg,
                 class_tags=inferred_class_tags,  # ✅ 用扩展后的 class_tags
                 query_plan=plan,
                 query=question,
-                config=self._cfg_to_dict(),
+                config=_cfg_dict,
                 norm_context=norm_context,
             )
 
